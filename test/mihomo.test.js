@@ -306,6 +306,22 @@ test('buildConfig：非 vless 节点不做 encryption 校验', async () => {
   assert.match(text, /encryption: bogus/); // trojan 的字段原样保留
 });
 
+test('buildConfig：type 大小写变体仍然走 vless 的 encryption 校验', async () => {
+  // parseClash 会把 type 归一化成小写，但这一层还会收到来自 state.json 的节点
+  // （手工编辑、旧版本残留），那里的 type 可能是 "VLESS" / " Vless "。判定写死
+  // 小写会让它们绕过兜底，一条坏 encryption 照样写进配置、让内核拒绝整份文件。
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 7890, apiPort: 9090, secret: 's', cnDirect: false };
+  for (const type of ['VLESS', 'Vless', ' vless ']) {
+    const { text, droppedEncryption } = buildConfig(
+      [{ name: 'n', type, server: 'example.com', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: 'PLACEHOLDER' }],
+      options,
+    );
+    assert.deepEqual(droppedEncryption, ['n'], type);
+    assert.doesNotMatch(text, /PLACEHOLDER/, type);
+  }
+});
+
 test('isIpv6LiteralServer：IPv4-mapped 的展开写法也算 IPv4', async () => {
   const { isIpv6LiteralServer } = await import('../lib/mihomo.js');
   assert.equal(isIpv6LiteralServer('0:0:0:0:0:ffff:1.2.3.4'), false);
