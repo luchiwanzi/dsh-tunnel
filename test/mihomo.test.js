@@ -227,9 +227,11 @@ test('buildConfig：形状不对的 encryption 不会进入配置', async () => 
     { name: 'bad', type: 'vless', server: 'example.com', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: 'PLACEHOLDER' },
     { name: 'good', type: 'vless', server: 'example.net', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: `mlkem768x25519plus.native.0rtt.${key}` },
   ];
-  const { text } = buildConfig(nodes, options);
+  const { text, droppedEncryption } = buildConfig(nodes, options);
   assert.doesNotMatch(text, /PLACEHOLDER/);
   assert.match(text, /mlkem768x25519plus\.native\.0rtt\.A{43}/);
+  // 调用方靠这个列表告诉用户"哪个节点的加密参数没读懂"，不能静默吞掉。
+  assert.deepEqual(droppedEncryption, ['bad']);
 });
 
 test('isIpv6LiteralServer：方括号与 zone 写法都算 IPv6 字面量', async () => {

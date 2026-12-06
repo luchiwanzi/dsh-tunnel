@@ -59,6 +59,8 @@ const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 const NODE_URI = /^(?:ss|vmess|trojan|vless|hysteria2|hy2|tuic|socks|socks5|socks5h):\/\//i;
 const EGRESS_URLS = ['https://ifconfig.me/ip', 'https://api.ipify.org?format=json', 'https://ipinfo.io/ip'];
 const DELAY_URL = 'https://www.gstatic.com/generate_204';
+/** 连接时可能追加的 IPv6 提示；每次连接前按这个模式清掉上一轮留下的那条。 */
+const IPV6_WARNING_RE = /^有 \d+ 个 IPv6 字面量节点，但未启用 IPv6/;
 
 /** @type {{subscriptionUrl:string,nodes:Array<Record<string, unknown>>,selected:string,updatedAt:string|null,format:string|null,warnings:string[],userinfo:Record<string,number>|null,hosts:Record<string,string>,ipv6:boolean}} */
 let state = {
@@ -678,6 +680,9 @@ async function dispatch(action, message) {
     return { state: publicState() };
   }
   if (action === 'setIpv6') {
+    // UI 上连接时会禁用这个开关，但工具/API 调用不经过 UI：状态文件说"开了"、
+    // 正在跑的内核却还是关的，是最难查的那种不一致。
+    if (runtime.connected) throw new Error('请先断开连接，再修改 IPv6 设置');
     await enqueue(async () => {
       const next = message.ipv6 === true;
       if (next !== state.ipv6) {
@@ -976,13 +981,16 @@ async function connectInternal() {
     // 未启用 IPv6 时，server 是 IPv6 字面量的节点在收发第一个字节前就会被
     // 内核拒绝。提前说清楚，省得用户从一次连接失败里自己猜原因。
     const ipv6LiteralNodes = nodesInUse.filter((node) => isIpv6LiteralServer(node.server));
+    // 每次连接都先清掉上一轮留下的同类提示：用户打开开关重连后，那条"未启用"
+    // 还挂在设置页上会自相矛盾。
+    state.warnings = state.warnings.filter((warning) => !IPV6_WARNING_RE.test(warning));
     if (state.ipv6 !== true && ipv6LiteralNodes.length > 0) {
       const note = `有 ${ipv6LiteralNodes.length} 个 IPv6 字面量节点，但未启用 IPv6，这些节点可能连不上（设置页可开启）`;
       if (!state.warnings.includes(note)) state.warnings = [note, ...state.warnings].slice(0, 8);
     }
     const { hosts, pinned } = await resolveProxyServers(nodesInUse, state.hosts);
     throwIfCancelled();
-    const { text, group } = buildConfig(nodesInUse, {
+    const { text, group, droppedEncryption } = buildConfig(nodesInUse, {
       mixedPort,
       apiPort,
       secret,
@@ -994,6 +1002,15 @@ async function connectInternal() {
       // first so a value pinned by the deployment is never silently dropped.
       directHosts: [...configuredDirectHosts, ...(Array.isArray(state.directHosts) ? state.directHosts : [])],
     });
+    // 形状被内核拒绝的 encryption 已经在 buildConfig 里摘掉了，否则一条坏值会让
+    // 整份配置加载失败。但摘掉之后节点会以裸 VLESS 去握手、连不上，所以必须告诉
+    // 用户是哪个节点、为什么 —— Clash YAML 订阅走不到 parseVless 的 warning。
+    if (droppedEncryption.length > 0) {
+      const names = droppedEncryption.slice(0, 3).join('、');
+      const suffix = droppedEncryption.length > 3 ? ' 等' : '';
+      const note = `${droppedEncryption.length} 个节点的 VLESS 加密参数内核不接受，已忽略（这些节点可能连不上）：${names}${suffix}`;
+      state.warnings = [note, ...state.warnings.filter((warning) => warning !== note)].slice(0, 8);
+    }
     await writeConfig(text);
     const pinNote = describePinned(pinned);
     if (pinNote !== '') {

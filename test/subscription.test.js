@@ -303,3 +303,27 @@ test('解析 vless 节点：base64 的 + 被解码成空格后视为形状不对
   assert.equal(result.nodes[0].encryption, undefined);
   assert.ok(result.warnings.some((warning) => warning.includes('加密参数')));
 });
+
+test('解析 vless 节点：type=http 是 HTTP/2 传输，不是 TCP 伪装', () => {
+  const uri =
+    'vless://00000000-0000-4000-8000-000000000000@example.com:443' +
+    '?security=tls&type=http&host=cdn.example.com&path=%2Fh2#h2-node';
+  const node = parseSubscription(uriList(uri)).nodes[0];
+  assert.equal(node.network, 'h2');
+  assert.deepEqual(node['h2-opts'], { host: ['cdn.example.com'], path: '/h2' });
+  assert.equal(node['http-opts'], undefined);
+});
+
+test('解析 vless 节点：headerType=http 才是 TCP 上的 HTTP 伪装', () => {
+  const uri =
+    'vless://00000000-0000-4000-8000-000000000000@example.com:443' +
+    '?security=none&type=tcp&headerType=http&host=cdn.example.com#obfs-node';
+  const node = parseSubscription(uriList(uri)).nodes[0];
+  assert.equal(node.network, 'http');
+  assert.equal(node['h2-opts'], undefined);
+  assert.deepEqual(node['http-opts'], {
+    method: 'GET',
+    path: ['/'],
+    headers: { Host: ['cdn.example.com'] },
+  });
+});
