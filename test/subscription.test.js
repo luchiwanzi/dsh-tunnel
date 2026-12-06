@@ -373,3 +373,26 @@ test('解析 vless 节点：TCP 伪装的 Host 头按逗号拆分', () => {
   ).nodes[0];
   assert.deepEqual(node['http-opts'].headers, { Host: ['a.com', 'b.com'] });
 });
+
+test('解析 vless 节点：多 host 时 SNI 只取第一个', () => {
+  const node = parseSubscription(
+    uriList('vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls&type=http&host=a.com,b.com#sni'),
+  ).nodes[0];
+  assert.equal(node.servername, 'a.com');
+  assert.deepEqual(node['h2-opts'].host, ['a.com', 'b.com']);
+});
+
+test('解析 vless 节点：headerType=http 只在 tcp 上生效', () => {
+  // type=kcp / quic 不能被改写成 HTTP 伪装，否则传输方式被静默换掉。
+  const node = parseSubscription(
+    uriList('vless://00000000-0000-4000-8000-000000000000@example.com:443?security=none&type=kcp&headerType=http#kcp'),
+  ).nodes[0];
+  assert.equal(node.network, 'kcp');
+  assert.equal(node['http-opts'], undefined);
+});
+
+test('解析 trojan 节点：type=http 映射为 h2', () => {
+  const node = parseSubscription(uriList('trojan://pw@example.com:443?type=http&host=a.com,b.com#tj-h2')).nodes[0];
+  assert.equal(node.network, 'h2');
+  assert.deepEqual(node['h2-opts'].host, ['a.com', 'b.com']);
+});

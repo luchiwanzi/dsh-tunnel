@@ -305,3 +305,26 @@ test('buildConfig：非 vless 节点不做 encryption 校验', async () => {
   assert.deepEqual(droppedEncryption, ['vl']);
   assert.match(text, /encryption: bogus/); // trojan 的字段原样保留
 });
+
+test('isIpv6LiteralServer：IPv4-mapped 的展开写法也算 IPv4', async () => {
+  const { isIpv6LiteralServer } = await import('../lib/mihomo.js');
+  assert.equal(isIpv6LiteralServer('0:0:0:0:0:ffff:1.2.3.4'), false);
+  assert.equal(isIpv6LiteralServer('0000:0000:0000:0000:0000:ffff:7f00:1'), false);
+  assert.equal(isIpv6LiteralServer('::ffff:1.2.3.4'), false);
+  assert.equal(isIpv6LiteralServer('2001:db8::1'), true);
+});
+
+test('buildConfig：只剥 IPv6 方括号，不改写 [example.com]', async () => {
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 1, apiPort: 2, secret: 's', cnDirect: false };
+  const domain = buildConfig([{ name: 'd', type: 'vless', server: '[example.com]', port: 443, uuid: '00000000-0000-4000-8000-000000000000' }], options);
+  assert.match(domain.text, /server: "?\[example\.com\]"?/);
+  const ipv6 = buildConfig([{ name: 'v', type: 'vless', server: '[::1]', port: 443, uuid: '00000000-0000-4000-8000-000000000000' }], options);
+  assert.match(ipv6.text, /server: ::1/);
+});
+
+test('buildConfig：ipv6 参数归一化为布尔', async () => {
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const { text } = buildConfig([], { mixedPort: 1, apiPort: 2, secret: 's', cnDirect: false, ipv6: 'yes' });
+  assert.match(text, /^ipv6: false$/m);
+});

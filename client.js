@@ -649,6 +649,10 @@ window.__ModuleLoader__.load({
       }
 
       async function toggleIpv6(next) {
+        if (connected) {
+          setError(t('updateNeedsDisconnect'));
+          return;
+        }
         const data = await perform('ipv6', () => request('setIpv6', { ipv6: next }));
         if (data) setNotice(next ? t('ipv6On') : t('ipv6Off'));
       }
