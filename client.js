@@ -326,7 +326,7 @@ window.__ModuleLoader__.load({
 .dshtunnel-scope p{margin:0 0 4px}
 .dshtunnel-loading{display:flex;align-items:center;justify-content:center;min-height:220px;color:var(--dsw-alias-label-secondary)}
 .dshtunnel-sep{height:1px;background:var(--dsw-alias-border-l1);margin:12px 0}
-.dshtunnel-allowinsecure{flex-direction:column;align-items:stretch;gap:6px}
+.dshtunnel-allowinsecure,.dshtunnel-ipv6{flex-direction:column;align-items:stretch;gap:6px}
 .dshtunnel-switch{display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px;color:var(--dsw-alias-label-primary)}
 .dshtunnel-switch input{width:15px;height:15px;accent-color:var(--dsw-alias-brand-primary);cursor:pointer}
 .dshtunnel-switch-label{font-weight:600}
@@ -877,7 +877,7 @@ window.__ModuleLoader__.load({
               h('input', {
                 type: 'checkbox',
                 checked: snapshot.subscription.ipv6 === true,
-                disabled: working,
+                disabled: connected || working,
                 onChange: (event) => toggleIpv6(event.target.checked),
               }),
               h('span', { className: 'dshtunnel-switch-label' }, t('ipv6')),
