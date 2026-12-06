@@ -96,6 +96,8 @@ Disconnect first. If you want to keep your subscription configuration, back up t
 - **DSH-scoped proxying**: After connecting, applies a DSH process-level HTTP proxy policy used by model requests, `web_search` / `web_fetch`, MCP, and subprocesses spawned later.
 - **Local-only listener**: The HTTP/SOCKS mixed proxy binds only to `127.0.0.1` on a random port; the management API reuses the existing DSH web service.
 - **IPv6-only node support**: Before connecting, each proxy server's hostname is resolved; nodes that resolve to an IPv6 address only are pinned into `hosts` so IPv6-only nodes (AAAA record only) can still connect. Nodes with an IPv4 answer, or that fail to resolve, keep their normal resolution path — connection is never blocked.
+- **IPv6 switch (off by default)**: A node whose `server` is an IPv6 literal (e.g. `[2001:db8::1]`) cannot be dialled while `ipv6` is off. Enable **IPv6** on the settings page for those nodes. It is global: turning it on also enables AAAA resolution for ordinary domains, so only enable it when your network can reach IPv6.
+
 - **Domestic-direct split routing**: Traffic matching `GEOSITE,cn` and `GEOIP,CN` goes direct; only the rest uses the selected node. The rule databases (`GeoSite.dat` / `GeoIP.dat`, ~27 MB) are downloaded and SHA256-verified on first connect; `DSH_TUNNEL_GEODATA_DIR` can point at a local directory for offline use. If the databases are unavailable it falls back to a global proxy and says so clearly in the settings page.
 - **Direct list**: When domestic split routing misses a site, add domains, IPs or CIDR blocks to go direct from the settings page.
 - **Agent tool**: Provides `tunnel_connection` to query status, import a subscription, connect, disconnect, switch nodes and test the exit.
@@ -172,7 +174,9 @@ If your current network cannot reach the subscription URL, switch to **Paste YAM
 
 The plugin does not reuse proxy groups or routing rules from the subscription; it creates a fixed `select` proxy group. Domestic-direct split routing is enabled by default: traffic matching `GEOSITE,cn` and `GEOIP,CN` goes direct and only the rest uses the selected node. Local, loopback and RFC1918 private addresses always go direct. When the rule databases are missing it falls back to a global proxy.
 
-Clash `hosts` mappings from the subscription are preserved, for compatibility with subscriptions that use a special domain as a node `server` and map it to a real CDN address via `hosts`. On connect the plugin additionally resolves every proxy server: IPv6-only nodes (IPv6 answer only) get their AAAA address pinned automatically, avoiding connection failures caused by the core's `ipv6: false`; resolution failures degrade silently and never block the connection.
+Clash `hosts` mappings from the subscription are preserved, for compatibility with subscriptions that use a special domain as a node `server` and map it to a real CDN address via `hosts`. On connect the plugin additionally resolves every proxy server: IPv6-only nodes (IPv6 answer only) get their AAAA address pinned automatically so their hostname can be resolved at all; resolution failures degrade silently and never block the connection.
+
+Nodes whose `server` is an IPv6 literal (for example `[2001:db8::1]`) are a separate case: the core refuses to dial them while `ipv6` is off, and `hosts` pinning does not apply to literals. Enable **IPv6** in the settings page for those. It is a global switch — turning it on also enables AAAA resolution for every domain, so only enable it when your network can actually reach IPv6.
 
 ## Data and security
 

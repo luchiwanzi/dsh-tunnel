@@ -256,13 +256,14 @@ test('解析 vless 节点：保留 VLESS Encryption 与 TCP+HTTP 伪装', () => 
   // 回归用例：这两个参数以前在 URI 解析时被静默丢弃，内核于是用裸 VLESS/TCP
   // 去握手，服务器在第一个字节断开 —— 表现为「TCP 能连、TLS 立刻断」，排查
   // 成本远高于解析失败。服务器、UUID、密钥均为文档保留值/占位符。
+  const key = 'A'.repeat(43);
   const uri =
     'vless://00000000-0000-4000-8000-000000000000@[2001:db8::1]:8443' +
-    '?security=none&encryption=mlkem768x25519plus.native.0rtt.PLACEHOLDER' +
+    `?security=none&encryption=mlkem768x25519plus.native.0rtt.${key}` +
     '&headerType=http&type=tcp&host=cdn.example.com#vless-http';
   const node = parseSubscription(uriList(uri)).nodes[0];
   assert.equal(node.network, 'http');
-  assert.equal(node.encryption, 'mlkem768x25519plus.native.0rtt.PLACEHOLDER');
+  assert.equal(node.encryption, `mlkem768x25519plus.native.0rtt.${key}`);
   assert.deepEqual(node['http-opts'], {
     method: 'GET',
     path: ['/'],
@@ -278,4 +279,27 @@ test('解析 vless 节点：未声明加密与伪装时不写入多余字段', (
   assert.equal(node.encryption, undefined);
   assert.equal(node['http-opts'], undefined);
   assert.equal(node.tls, true);
+});
+
+test('解析 vless 节点：形状不对的 encryption 被丢弃，节点仍然保留', () => {
+  // 内核解析 proxies 时是整份数组一起校验的：一个坏 encryption 会让整份配置
+  // 被拒，用户一个节点都用不了。所以这里只保留形状合法的值，并给出提示。
+  const uri =
+    'vless://00000000-0000-4000-8000-000000000000@example.com:8443' +
+    '?security=none&encryption=PLACEHOLDER&type=tcp#bad-encryption';
+  const result = parseSubscription(uriList(uri));
+  assert.equal(result.nodes.length, 1);
+  assert.equal(result.nodes[0].encryption, undefined);
+  assert.equal(result.nodes[0].__invalidEncryption, undefined);
+  assert.ok(result.warnings.some((warning) => warning.includes('加密参数')));
+});
+
+test('解析 vless 节点：base64 的 + 被解码成空格后视为形状不对', () => {
+  // URLSearchParams 按 form-urlencoded 解析，裸 + 会变成空格，密钥当场损坏。
+  const uri =
+    'vless://00000000-0000-4000-8000-000000000000@example.com:8443' +
+    '?security=none&encryption=mlkem768x25519plus.native.0rtt.abc+def&type=tcp#plus';
+  const result = parseSubscription(uriList(uri));
+  assert.equal(result.nodes[0].encryption, undefined);
+  assert.ok(result.warnings.some((warning) => warning.includes('加密参数')));
 });

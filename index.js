@@ -39,6 +39,7 @@ import {
   testConfig,
   describeCoreProblem,
   makeConfigRunner,
+  isIpv6LiteralServer,
 } from './lib/mihomo.js';
 
 const API_PATH = '/dsh-tunnel/api';
@@ -59,7 +60,7 @@ const NODE_URI = /^(?:ss|vmess|trojan|vless|hysteria2|hy2|tuic|socks|socks5|sock
 const EGRESS_URLS = ['https://ifconfig.me/ip', 'https://api.ipify.org?format=json', 'https://ipinfo.io/ip'];
 const DELAY_URL = 'https://www.gstatic.com/generate_204';
 
-/** @type {{subscriptionUrl:string,nodes:Array<Record<string, unknown>>,selected:string,updatedAt:string|null,format:string|null,warnings:string[],userinfo:Record<string,number>|null,hosts:Record<string,string>}} */
+/** @type {{subscriptionUrl:string,nodes:Array<Record<string, unknown>>,selected:string,updatedAt:string|null,format:string|null,warnings:string[],userinfo:Record<string,number>|null,hosts:Record<string,string>,ipv6:boolean}} */
 let state = {
   subscriptionUrl: '',
   nodes: [],
@@ -70,6 +71,7 @@ let state = {
   userinfo: null,
   hosts: {},
   allowInsecure: false,
+  ipv6: false,
   directHosts: [],
 };
 
@@ -167,6 +169,7 @@ export function apply(ctx, config = {}) {
     userinfo: null,
     hosts: {},
     allowInsecure: false,
+    ipv6: false,
     // Every place that rebuilds `state` has to list this field, or it vanishes
     // on that reset and the next read throws "not iterable". `loadState` fills
     // it from disk a moment later; the empty array here is what keeps the shape
@@ -352,6 +355,7 @@ async function loadState() {
   state.hosts = sanitizeHosts(parsed.hosts);
   state.selected = typeof parsed.selected === 'string' ? parsed.selected : '';
   state.allowInsecure = parsed.allowInsecure === true;
+  state.ipv6 = parsed.ipv6 === true;
   state.directHosts = Array.isArray(parsed.directHosts)
     ? parsed.directHosts.filter((item) => typeof item === 'string' && item.trim() !== '').slice(0, 200)
     : [];
@@ -376,6 +380,7 @@ async function saveState() {
       nodes: state.nodes,
       selected: state.selected,
       allowInsecure: state.allowInsecure,
+      ipv6: state.ipv6 === true,
       directHosts: Array.isArray(state.directHosts) ? state.directHosts : [],
     },
     null,
@@ -521,6 +526,7 @@ function publicState() {
       userinfo: state.userinfo,
       nodeCount: activeNodes().length,
       allowInsecure: state.allowInsecure,
+      ipv6: state.ipv6 === true,
     },
     nodes: state.nodes.map((node) => ({ name: node.name, type: node.type, insecure: node.insecure === true, hidden: node.insecure === true && state.allowInsecure !== true })),
     selected: state.selected,
@@ -666,6 +672,16 @@ async function dispatch(action, message) {
         // 若不在这里回退，连接时会把内核不认识的名字 PUT 给代理组而失败。
         const usable = activeNodes();
         if (!usable.some((node) => node.name === state.selected)) state.selected = usable[0]?.name ?? '';
+        await saveState();
+      }
+    });
+    return { state: publicState() };
+  }
+  if (action === 'setIpv6') {
+    await enqueue(async () => {
+      const next = message.ipv6 === true;
+      if (next !== state.ipv6) {
+        state.ipv6 = next;
         await saveState();
       }
     });
@@ -876,6 +892,9 @@ async function clearSubscription() {
     userinfo: null,
     hosts: {},
     allowInsecure: false,
+    // IPv6 is a user setting, like the direct list: clearing the subscription
+    // must not silently turn it back off.
+    ipv6: state.ipv6 === true,
     // Removing a subscription clears what came with it, but the direct list is
     // the user's own setting and is not part of the subscription — it survives.
     directHosts: Array.isArray(state.directHosts) ? state.directHosts : [],
@@ -954,6 +973,13 @@ async function connectInternal() {
     const { mixedPort, apiPort } = await allocatePorts();
     const secret = randomBytes(24).toString('hex');
     const nodesInUse = activeNodes();
+    // 未启用 IPv6 时，server 是 IPv6 字面量的节点在收发第一个字节前就会被
+    // 内核拒绝。提前说清楚，省得用户从一次连接失败里自己猜原因。
+    const ipv6LiteralNodes = nodesInUse.filter((node) => isIpv6LiteralServer(node.server));
+    if (state.ipv6 !== true && ipv6LiteralNodes.length > 0) {
+      const note = `有 ${ipv6LiteralNodes.length} 个 IPv6 字面量节点，但未启用 IPv6，这些节点可能连不上（设置页可开启）`;
+      if (!state.warnings.includes(note)) state.warnings = [note, ...state.warnings].slice(0, 8);
+    }
     const { hosts, pinned } = await resolveProxyServers(nodesInUse, state.hosts);
     throwIfCancelled();
     const { text, group } = buildConfig(nodesInUse, {
@@ -962,6 +988,7 @@ async function connectInternal() {
       secret,
       hosts,
       cnDirect,
+      ipv6: state.ipv6 === true,
       // The config file is for a fixed list the deployment owns; the UI list is
       // what the person in front of it just typed. Both are honoured, config
       // first so a value pinned by the deployment is never silently dropped.

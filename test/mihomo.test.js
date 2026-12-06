@@ -205,20 +205,38 @@ test('expectedSha256 的 pin 都是 64 位小写 hex', () => {
   }
 });
 
-test('buildConfig：只有 IPv6 字面量节点才打开 ipv6', async () => {
-  // ipv6: false 让 mihomo 拒绝拨号 IPv6 字面量服务器（dns resolve failed:
-  // ip version error），而 hosts 钉住对字面量 server 不生效，所以这个全局
-  // 开关是唯一可用的杠杆。它不应该因为一个 IPv4 订阅就被打开。
+test('buildConfig：ipv6 由调用方决定，不按节点自动推断', async () => {
+  // 打开 ipv6 会同时改变普通域名的 AAAA 解析，属于用户可见的取舍，不能由
+  // 「订阅里恰好有一个 IPv6 字面量节点」替他决定。默认关闭，设置页开关决定。
   const { buildConfig } = await import('../lib/mihomo.js');
   const options = { mixedPort: 7890, apiPort: 9090, secret: 'test', cnDirect: false };
-  const v6 = buildConfig(
-    [{ name: 'v6', type: 'vless', server: '2001:db8::1', port: 8443, uuid: '00000000-0000-4000-8000-000000000000' }],
-    options,
-  );
-  assert.match(v6.text, /^ipv6: true$/m);
-  const v4 = buildConfig(
-    [{ name: 'v4', type: 'vless', server: 'example.com', port: 443, uuid: '00000000-0000-4000-8000-000000000000' }],
-    options,
-  );
-  assert.match(v4.text, /^ipv6: false$/m);
+  const nodes = [
+    { name: 'v6', type: 'vless', server: '2001:db8::1', port: 8443, uuid: '00000000-0000-4000-8000-000000000000' },
+  ];
+  assert.match(buildConfig(nodes, options).text, /^ipv6: false$/m);
+  assert.match(buildConfig(nodes, { ...options, ipv6: true }).text, /^ipv6: true$/m);
+});
+
+test('buildConfig：形状不对的 encryption 不会进入配置', async () => {
+  // 内核会因为一个坏值拒绝整份 proxies 数组，所以这一层必须兜底：YAML 订阅、
+  // 旧 state.json、调用方直接构造的节点都从这里经过，却都不经过 parseVless。
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 7890, apiPort: 9090, secret: 'test', cnDirect: false };
+  const key = 'A'.repeat(43);
+  const nodes = [
+    { name: 'bad', type: 'vless', server: 'example.com', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: 'PLACEHOLDER' },
+    { name: 'good', type: 'vless', server: 'example.net', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: `mlkem768x25519plus.native.0rtt.${key}` },
+  ];
+  const { text } = buildConfig(nodes, options);
+  assert.doesNotMatch(text, /PLACEHOLDER/);
+  assert.match(text, /mlkem768x25519plus\.native\.0rtt\.A{43}/);
+});
+
+test('isIpv6LiteralServer：方括号与 zone 写法都算 IPv6 字面量', async () => {
+  const { isIpv6LiteralServer } = await import('../lib/mihomo.js');
+  assert.equal(isIpv6LiteralServer('2001:db8::1'), true);
+  assert.equal(isIpv6LiteralServer('[2001:db8::1]'), true);
+  assert.equal(isIpv6LiteralServer('fe80::1%eth0'), true);
+  assert.equal(isIpv6LiteralServer('example.com'), false);
+  assert.equal(isIpv6LiteralServer('192.0.2.1'), false);
 });
