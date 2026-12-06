@@ -82,3 +82,11 @@ test('encryption：padding 段按内核 ParsePadding 校验', () => {
   ];
   for (const value of rejected) assert.equal(sanitizeVlessEncryption(value), undefined, value);
 });
+
+test('encryption：大小写变体的 none 归一化', () => {
+  // 内核只认小写 none；大写变体归一化后写回，避免走到"无法识别"的误导提示。
+  for (const value of ['none', 'NONE', 'None', ' none ']) {
+    assert.equal(sanitizeVlessEncryption(value), 'none', value);
+  }
+  assert.equal(sanitizeVlessEncryption('NONE.x'), undefined);
+});

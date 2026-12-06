@@ -396,3 +396,13 @@ test('解析 trojan 节点：type=http 映射为 h2', () => {
   assert.equal(node.network, 'h2');
   assert.deepEqual(node['h2-opts'].host, ['a.com', 'b.com']);
 });
+
+test('解析 vless 节点：encryption 的 none 大小写变体不触发警告', () => {
+  for (const enc of ['NONE', 'None']) {
+    const node = parseSubscription(
+      uriList(`vless://00000000-0000-4000-8000-000000000000@example.com:443?security=none&encryption=${enc}#n`),
+    ).nodes[0];
+    assert.equal(node.encryption, 'none', enc);
+    assert.notEqual(node.__invalidEncryption, true, enc);
+  }
+});

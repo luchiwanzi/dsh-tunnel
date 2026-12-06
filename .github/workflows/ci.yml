@@ -33,6 +33,7 @@ jobs:
           node --check lib/ip.js
           node --check lib/resolve.js
           node --check lib/vless.js
+          node --check lib/notices.js
 
       - name: Lint
         run: pnpm exec eslint .
