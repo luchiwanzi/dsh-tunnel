@@ -280,3 +280,15 @@ test('buildConfig：方括号形式的 IPv6 server 被剥成裸地址', async ()
   assert.match(text, /server: 2001:db8::1/);
   assert.doesNotMatch(text, /\[2001:db8::1\]/);
 });
+
+test('isIpv6LiteralServer：IPv4-mapped 地址不算 IPv6', async () => {
+  // ::ffff:1.2.3.4 在内核里按 IPv4 拨号，ipv6:false 也能连通（已用 TCP
+  // listener 实测）。把它算成 IPv6 节点会触发一条假提示。
+  const { isIpv6LiteralServer } = await import('../lib/mihomo.js');
+  assert.equal(isIpv6LiteralServer('::ffff:1.2.3.4'), false);
+  assert.equal(isIpv6LiteralServer('[::ffff:1.2.3.4]'), false);
+  assert.equal(isIpv6LiteralServer('::ffff:7f00:1'), false);
+  assert.equal(isIpv6LiteralServer('2001:db8::1'), true);
+  assert.equal(isIpv6LiteralServer('::1'), true);
+  assert.equal(isIpv6LiteralServer('example.com'), false);
+});

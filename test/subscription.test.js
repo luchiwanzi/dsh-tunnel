@@ -335,3 +335,25 @@ test('解析 vless 节点：h2 的 host 按逗号拆成数组', () => {
   const node = parseSubscription(uriList(uri)).nodes[0];
   assert.deepEqual(node['h2-opts'].host, ['a.example.com', 'b.example.com']);
 });
+
+test('解析 vless 节点：大写 type / headerType / security 不再退化', () => {
+  // 部分面板导出 type=HTTP、headerType=HTTP、security=TLS；原样比较会让节点
+  // 静默退化成 TCP（或丢失 TLS），表现是"连上就断"而不是报错。
+  const h2 = parseSubscription(
+    uriList('vless://00000000-0000-4000-8000-000000000000@example.com:443?security=TLS&type=HTTP&host=cdn.example.com&path=%2Fh2#h2-upper'),
+  ).nodes[0];
+  assert.equal(h2.network, 'h2');
+  assert.equal(h2.tls, true);
+
+  const obfs = parseSubscription(
+    uriList('vless://00000000-0000-4000-8000-000000000000@example.com:443?security=none&type=TCP&headerType=HTTP&host=cdn.example.com#obfs-upper'),
+  ).nodes[0];
+  assert.equal(obfs.network, 'http');
+  assert.deepEqual(obfs['http-opts'].headers, { Host: ['cdn.example.com'] });
+
+  const ws = parseSubscription(
+    uriList('vless://00000000-0000-4000-8000-000000000000@example.com:443?security=none&type=WS&path=%2Fws#ws-upper'),
+  ).nodes[0];
+  assert.equal(ws.network, 'ws');
+  assert.equal(ws['ws-opts'].path, '/ws');
+});
