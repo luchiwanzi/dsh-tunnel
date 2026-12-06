@@ -251,3 +251,31 @@ test('警告中的节点名不携带控制字符', () => {
   assert.ok(result.nodes.length === 1);
   assert.ok(!/\p{Cc}/u.test(warning), JSON.stringify(warning));
 });
+
+test('解析 vless 节点：保留 VLESS Encryption 与 TCP+HTTP 伪装', () => {
+  // 回归用例：这两个参数以前在 URI 解析时被静默丢弃，内核于是用裸 VLESS/TCP
+  // 去握手，服务器在第一个字节断开 —— 表现为「TCP 能连、TLS 立刻断」，排查
+  // 成本远高于解析失败。服务器、UUID、密钥均为文档保留值/占位符。
+  const uri =
+    'vless://00000000-0000-4000-8000-000000000000@[2001:db8::1]:8443' +
+    '?security=none&encryption=mlkem768x25519plus.native.0rtt.PLACEHOLDER' +
+    '&headerType=http&type=tcp&host=cdn.example.com#vless-http';
+  const node = parseSubscription(uriList(uri)).nodes[0];
+  assert.equal(node.network, 'http');
+  assert.equal(node.encryption, 'mlkem768x25519plus.native.0rtt.PLACEHOLDER');
+  assert.deepEqual(node['http-opts'], {
+    method: 'GET',
+    path: ['/'],
+    headers: { Host: ['cdn.example.com'] },
+  });
+  assert.equal(node.tls, undefined);
+});
+
+test('解析 vless 节点：未声明加密与伪装时不写入多余字段', () => {
+  const uri = 'vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls&type=tcp#plain';
+  const node = parseSubscription(uriList(uri)).nodes[0];
+  assert.equal(node.network, 'tcp');
+  assert.equal(node.encryption, undefined);
+  assert.equal(node['http-opts'], undefined);
+  assert.equal(node.tls, true);
+});

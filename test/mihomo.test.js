@@ -204,3 +204,21 @@ test('expectedSha256 的 pin 都是 64 位小写 hex', () => {
     }
   }
 });
+
+test('buildConfig：只有 IPv6 字面量节点才打开 ipv6', async () => {
+  // ipv6: false 让 mihomo 拒绝拨号 IPv6 字面量服务器（dns resolve failed:
+  // ip version error），而 hosts 钉住对字面量 server 不生效，所以这个全局
+  // 开关是唯一可用的杠杆。它不应该因为一个 IPv4 订阅就被打开。
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 7890, apiPort: 9090, secret: 'test', cnDirect: false };
+  const v6 = buildConfig(
+    [{ name: 'v6', type: 'vless', server: '2001:db8::1', port: 8443, uuid: '00000000-0000-4000-8000-000000000000' }],
+    options,
+  );
+  assert.match(v6.text, /^ipv6: true$/m);
+  const v4 = buildConfig(
+    [{ name: 'v4', type: 'vless', server: 'example.com', port: 443, uuid: '00000000-0000-4000-8000-000000000000' }],
+    options,
+  );
+  assert.match(v4.text, /^ipv6: false$/m);
+});
