@@ -327,3 +327,11 @@ test('解析 vless 节点：headerType=http 才是 TCP 上的 HTTP 伪装', () =
     headers: { Host: ['cdn.example.com'] },
   });
 });
+
+test('解析 vless 节点：h2 的 host 按逗号拆成数组', () => {
+  const uri =
+    'vless://00000000-0000-4000-8000-000000000000@example.com:443' +
+    '?security=tls&type=http&host=a.example.com,b.example.com&path=%2Fh2#h2-multi';
+  const node = parseSubscription(uriList(uri)).nodes[0];
+  assert.deepEqual(node['h2-opts'].host, ['a.example.com', 'b.example.com']);
+});

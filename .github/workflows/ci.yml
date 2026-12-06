@@ -32,6 +32,7 @@ jobs:
           node --check lib/mihomo.js
           node --check lib/ip.js
           node --check lib/resolve.js
+          node --check lib/vless.js
 
       - name: Lint
         run: pnpm exec eslint .

@@ -57,3 +57,28 @@ test('encryption：padding 段不改变原值', () => {
   const withPadding = `mlkem768x25519plus.native.1rtt.${KEY32}.100-111-1111.${KEY32}`;
   assert.equal(sanitizeVlessEncryption(withPadding), withPadding);
 });
+
+test('encryption：padding 段按内核 ParsePadding 校验', () => {
+  // 内核把 <20 字符的段用 "." 拼起来交给 ParsePadding：每段 a-b-c（三段整数），
+  // 首段 a>=100 且 b/c>=35，偶数段的 max(b,c) 累加不超过 65553。格式不对同样
+  // 会让整份 proxies 被拒，不能只做字符粗筛。
+  const prefix = `mlkem768x25519plus.native.0rtt.${KEY32}`;
+  const accepted = [
+    `${prefix}.100-111-1111`,
+    `${prefix}.100-111-1111-2222`, // 第 4 段起被内核忽略
+    `${prefix}.999-999-9999`,
+    `${prefix}.100-111-1111.75-0-111`, // 第二组是 gaps，数值不参与校验
+    `${prefix}.`, // 唯一的空 padding 拼出来是空串，内核按"无 padding"处理
+  ];
+  for (const value of accepted) assert.equal(sanitizeVlessEncryption(value), value, value);
+
+  const rejected = [
+    `${prefix}.abcdefghijklmnopqrs`,
+    `${prefix}.1-2-3`, // 首段 <100
+    `${prefix}.100-34-1111`, // 首段 b < 35
+    `${prefix}.100-111`, // 不足三段
+    `${prefix}.0-0-0`,
+    `${prefix}..`, // 拼接后出现空组
+  ];
+  for (const value of rejected) assert.equal(sanitizeVlessEncryption(value), undefined, value);
+});

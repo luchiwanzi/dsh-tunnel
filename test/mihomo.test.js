@@ -267,3 +267,16 @@ test('buildConfig：encryption 为 null 时移除字段，但不报告为丢弃'
   assert.doesNotMatch(text, /encryption:/);
   assert.deepEqual(droppedEncryption, []);
 });
+
+test('buildConfig：方括号形式的 IPv6 server 被剥成裸地址', async () => {
+  // Clash 订阅里常见 server: "[2001:db8::1]"；内核只接受裸地址，不剥方括号会把它
+  // 当域名去解析，节点永远连不上（设置页里"打开 IPv6 即可"也就成了空头支票）。
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 7890, apiPort: 9090, secret: 'test', cnDirect: false };
+  const nodes = [
+    { name: 'v6', type: 'vless', server: '[2001:db8::1]', port: 8443, uuid: '00000000-0000-4000-8000-000000000000' },
+  ];
+  const { text } = buildConfig(nodes, options);
+  assert.match(text, /server: 2001:db8::1/);
+  assert.doesNotMatch(text, /\[2001:db8::1\]/);
+});

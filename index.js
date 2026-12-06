@@ -20,6 +20,7 @@ import { pinnedFetchAny } from './lib/pinned-fetch.js';
 import { normalizeForVisit, resolveRedirect } from './lib/redirect-policy.js';
 import { assertSafeTarget } from './lib/ssrf-guard.js';
 import { describePinned, pinIpv6OnlyServers } from './lib/resolve.js';
+import { addConnectWarning, clearConnectWarnings } from './lib/notices.js';
 import {
   buildConfig,
   CORE_VERSION,
@@ -59,9 +60,6 @@ const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 const NODE_URI = /^(?:ss|vmess|trojan|vless|hysteria2|hy2|tuic|socks|socks5|socks5h):\/\//i;
 const EGRESS_URLS = ['https://ifconfig.me/ip', 'https://api.ipify.org?format=json', 'https://ipinfo.io/ip'];
 const DELAY_URL = 'https://www.gstatic.com/generate_204';
-/** 连接时可能追加的 IPv6 提示；每次连接前按这个模式清掉上一轮留下的那条。 */
-const IPV6_WARNING_RE = /^有 \d+ 个 IPv6 字面量节点，但未启用 IPv6/;
-
 /** @type {{subscriptionUrl:string,nodes:Array<Record<string, unknown>>,selected:string,updatedAt:string|null,format:string|null,warnings:string[],userinfo:Record<string,number>|null,hosts:Record<string,string>,ipv6:boolean}} */
 let state = {
   subscriptionUrl: '',
@@ -684,6 +682,8 @@ async function dispatch(action, message) {
     // 正在跑的内核却还是关的，是最难查的那种不一致。
     if (runtime.connected) throw new Error('请先断开连接，再修改 IPv6 设置');
     await enqueue(async () => {
+      // 排队期间 connect 可能已经完成，入队前的检查这时已经过期。
+      if (runtime.connected) throw new Error('请先断开连接，再修改 IPv6 设置');
       const next = message.ipv6 === true;
       if (next !== state.ipv6) {
         state.ipv6 = next;
@@ -983,10 +983,12 @@ async function connectInternal() {
     const ipv6LiteralNodes = nodesInUse.filter((node) => isIpv6LiteralServer(node.server));
     // 每次连接都先清掉上一轮留下的同类提示：用户打开开关重连后，那条"未启用"
     // 还挂在设置页上会自相矛盾。
-    state.warnings = state.warnings.filter((warning) => !IPV6_WARNING_RE.test(warning));
+    const warningsBefore = state.warnings.join('\n');
+    // 按模式清掉上一轮的同族提示，本轮有问题再重新追加（见 lib/notices.js）。
+    state.warnings = clearConnectWarnings(state.warnings);
     if (state.ipv6 !== true && ipv6LiteralNodes.length > 0) {
       const note = `有 ${ipv6LiteralNodes.length} 个 IPv6 字面量节点，但未启用 IPv6，这些节点可能连不上（设置页可开启）`;
-      if (!state.warnings.includes(note)) state.warnings = [note, ...state.warnings].slice(0, 8);
+      if (!state.warnings.includes(note)) state.warnings = addConnectWarning(state.warnings, note);
     }
     const { hosts, pinned } = await resolveProxyServers(nodesInUse, state.hosts);
     throwIfCancelled();
@@ -1009,8 +1011,10 @@ async function connectInternal() {
       const names = droppedEncryption.slice(0, 3).join('、');
       const suffix = droppedEncryption.length > 3 ? ' 等' : '';
       const note = `${droppedEncryption.length} 个节点的 VLESS 加密参数内核不接受，已忽略（这些节点可能连不上）：${names}${suffix}`;
-      state.warnings = [note, ...state.warnings.filter((warning) => warning !== note)].slice(0, 8);
+      state.warnings = addConnectWarning(state.warnings, note);
     }
+    // 提示只改内存的话，重启后旧提示会从 state.json 里复活。
+    if (state.warnings.join('\n') !== warningsBefore) await saveState();
     await writeConfig(text);
     const pinNote = describePinned(pinned);
     if (pinNote !== '') {
