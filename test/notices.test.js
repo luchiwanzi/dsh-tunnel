@@ -35,3 +35,9 @@ test('clearConnectWarnings：非法输入返回空数组', () => {
   assert.deepEqual(clearConnectWarnings(null), []);
   assert.deepEqual(clearConnectWarnings('x'), []);
 });
+
+test('clearConnectWarnings：分流数据库提示按轮清理', () => {
+  // 缺 GeoSite/GeoIP 时每次连接都会追加一条；库恢复后旧提示不能继续挂着。
+  const note = '分流规则数据库不可用（GeoSite.dat），本次连接已回退为全局代理：所有流量仍走所选节点，国内站点不会直连。';
+  assert.deepEqual(clearConnectWarnings([note, note, '订阅已更新']), ['订阅已更新']);
+});

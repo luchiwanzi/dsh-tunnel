@@ -357,3 +357,19 @@ test('解析 vless 节点：大写 type / headerType / security 不再退化', (
   assert.equal(ws.network, 'ws');
   assert.equal(ws['ws-opts'].path, '/ws');
 });
+
+test('解析 vless 节点：h2 默认 host 对 IPv6 字面量补方括号', () => {
+  // :authority 里的 IPv6 必须写成 [addr]，否则 2001:db8::1 会被按最后一个冒号
+  // 拆成 host + port。
+  const node = parseSubscription(
+    uriList('vless://00000000-0000-4000-8000-000000000000@[2001:db8::1]:443?security=none&type=http#h2v6'),
+  ).nodes[0];
+  assert.deepEqual(node['h2-opts'].host, ['[2001:db8::1]']);
+});
+
+test('解析 vless 节点：TCP 伪装的 Host 头按逗号拆分', () => {
+  const node = parseSubscription(
+    uriList('vless://00000000-0000-4000-8000-000000000000@example.com:443?security=none&type=tcp&headerType=http&host=a.com,b.com#obfs'),
+  ).nodes[0];
+  assert.deepEqual(node['http-opts'].headers, { Host: ['a.com', 'b.com'] });
+});

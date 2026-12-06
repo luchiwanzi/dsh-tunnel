@@ -953,6 +953,7 @@ async function connectInternal() {
     });
     throwIfCancelled();
     const cnDirect = missingGeodata.length === 0;
+    let geodataNote = null;
     if (!cnDirect) {
       // Say it in three places, because each reaches a different reader: the
       // log for whoever debugs it, the connection error line for whoever just
@@ -968,10 +969,9 @@ async function connectInternal() {
       if (logger && typeof logger.warn === 'function') {
         logger.warn(`tunnel: 分流规则数据库不可用（${detail}），已回退为全局代理`);
       }
-      state.warnings = [
-        `分流规则数据库不可用（${detail}），本次连接已回退为全局代理：所有流量仍走所选节点，国内站点不会直连。`,
-        ...state.warnings,
-      ].slice(0, 8);
+      // 这条提示也要按轮清理，否则每次连接都会再堆一条同样的文案。记录在
+      // geodataNote 里，等下面清完上一轮再追加（见 clearConnectWarnings）。
+      geodataNote = `分流规则数据库不可用（${detail}），本次连接已回退为全局代理：所有流量仍走所选节点，国内站点不会直连。`;
       runtime.lastError = `分流未生效：缺少 ${detail}，已回退为全局代理`;
     }
 
@@ -990,6 +990,11 @@ async function connectInternal() {
       const note = `有 ${ipv6LiteralNodes.length} 个 IPv6 字面量节点，但未启用 IPv6，这些节点可能连不上（设置页可开启）`;
       if (!state.warnings.includes(note)) state.warnings = addConnectWarning(state.warnings, note);
     }
+    if (geodataNote !== null) state.warnings = addConnectWarning(state.warnings, geodataNote);
+    // 清理结果先落盘：后面 resolve / buildConfig 失败或用户取消时，旧提示
+    // 不能因为"没走到成功路径"而复活。
+    const warningsAfterCleanup = state.warnings.join('\n');
+    if (warningsAfterCleanup !== warningsBefore) await saveState();
     const { hosts, pinned } = await resolveProxyServers(nodesInUse, state.hosts);
     throwIfCancelled();
     const { text, group, droppedEncryption } = buildConfig(nodesInUse, {
@@ -1013,8 +1018,8 @@ async function connectInternal() {
       const note = `${droppedEncryption.length} 个节点的 VLESS 加密参数内核不接受，已忽略（这些节点可能连不上）：${names}${suffix}`;
       state.warnings = addConnectWarning(state.warnings, note);
     }
-    // 提示只改内存的话，重启后旧提示会从 state.json 里复活。
-    if (state.warnings.join('\n') !== warningsBefore) await saveState();
+    // 追加了丢弃提示才需要再落一次盘。
+    if (state.warnings.join('\n') !== warningsAfterCleanup) await saveState();
     await writeConfig(text);
     const pinNote = describePinned(pinned);
     if (pinNote !== '') {

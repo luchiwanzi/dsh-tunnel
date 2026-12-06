@@ -292,3 +292,16 @@ test('isIpv6LiteralServer：IPv4-mapped 地址不算 IPv6', async () => {
   assert.equal(isIpv6LiteralServer('::1'), true);
   assert.equal(isIpv6LiteralServer('example.com'), false);
 });
+
+test('buildConfig：非 vless 节点不做 encryption 校验', async () => {
+  // encryption 是 VLESS 专属字段；trojan 上带了它内核也不会解析，删字段 + 告警
+  // 会把正常节点说成"加密参数内核不接受"。
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const nodes = [
+    { name: 'tj', type: 'trojan', server: 'example.com', port: 443, password: 'x', encryption: 'bogus' },
+    { name: 'vl', type: 'vless', server: 'example.com', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: 'bogus' },
+  ];
+  const { text, droppedEncryption } = buildConfig(nodes, { mixedPort: 7890, apiPort: 9090, secret: 's', cnDirect: false, ipv6: false });
+  assert.deepEqual(droppedEncryption, ['vl']);
+  assert.match(text, /encryption: bogus/); // trojan 的字段原样保留
+});
