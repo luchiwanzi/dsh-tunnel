@@ -306,10 +306,30 @@ test('buildConfig：非 vless 节点不做 encryption 校验', async () => {
   assert.match(text, /encryption: bogus/); // trojan 的字段原样保留
 });
 
-test('buildConfig：type 大小写变体仍然走 vless 的 encryption 校验', async () => {
-  // parseClash 会把 type 归一化成小写，但这一层还会收到来自 state.json 的节点
-  // （手工编辑、旧版本残留），那里的 type 可能是 "VLESS" / " Vless "。判定写死
-  // 小写会让它们绕过兜底，一条坏 encryption 照样写进配置、让内核拒绝整份文件。
+test('buildConfig：type 归一化成小写写进配置', async () => {
+  // 内核按精确小写匹配 proxy 类型（adapter/outbound/parser.go 的 switch），
+  // `type: VLESS` 会报 `unsupport proxy type` 并让整份配置加载失败——实测
+  // vless/vmess/trojan/ss/socks5/http/hysteria2/tuic 全都如此。parseClash 会把
+  // type 归一化，但 buildConfig 还会收到来自 state.json（手工编辑、旧版本残留）
+  // 的节点，所以这一层必须自己兜底。
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 7890, apiPort: 9090, secret: 's', cnDirect: false };
+  for (const [input, expected] of [
+    ['VLESS', 'vless'],
+    ['Vless', 'vless'],
+    [' vless ', 'vless'],
+    ['Trojan', 'trojan'],
+    ['SS', 'ss'],
+    ['SOCKS5', 'socks5'],
+  ]) {
+    const { text } = buildConfig([{ name: 'n', type: input, server: 'example.com', port: 443 }], options);
+    assert.match(text, new RegExp(`^ {4}type: ${expected}$`, 'm'), input);
+  }
+});
+
+test('buildConfig：type 归一化后 encryption 兜底仍然生效', async () => {
+  // 只把 type 写进配置而不归一化，等于"摘掉了坏 encryption 却仍然被内核拒绝"——
+  // 兜底形同虚设。这里同时断言两件事：坏值被摘掉，且 type 已是内核接受的小写。
   const { buildConfig } = await import('../lib/mihomo.js');
   const options = { mixedPort: 7890, apiPort: 9090, secret: 's', cnDirect: false };
   for (const type of ['VLESS', 'Vless', ' vless ']) {
@@ -319,6 +339,7 @@ test('buildConfig：type 大小写变体仍然走 vless 的 encryption 校验', 
     );
     assert.deepEqual(droppedEncryption, ['n'], type);
     assert.doesNotMatch(text, /PLACEHOLDER/, type);
+    assert.match(text, /^ {4}type: vless$/m, type);
   }
 });
 
