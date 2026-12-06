@@ -104,6 +104,10 @@ window.__ModuleLoader__.load({
       allowInsecureHint: 'Reject nodes with skip-cert-verify by default (recommended). Enable only if you trust the subscription and accept the man-in-the-middle risk.',
       allowInsecureOn: 'Insecure nodes are now allowed.',
       allowInsecureOff: 'Insecure nodes are now hidden. Re-enable to restore them.',
+      ipv6: 'Enable IPv6',
+      ipv6Hint: 'Enables AAAA resolution for every domain, not only IPv6 nodes. Turn it on only when your network can actually reach IPv6. Takes effect on the next connection.',
+      ipv6On: 'IPv6 enabled. Takes effect on the next connection.',
+      ipv6Off: 'IPv6 disabled. Takes effect on the next connection.',
       nodeHidden: 'Hidden: this node disables certificate verification. Enable “Allow insecure nodes” to use it.',
       directListTitle: 'Direct domains',
       directListHint: 'Domestic traffic already goes direct. Add sites that should too — a hostname, a domain suffix, an IP, or a CIDR block.',
@@ -211,6 +215,10 @@ window.__ModuleLoader__.load({
       allowInsecureHint: '默认拒绝 skip-cert-verify（关闭证书校验）节点，存在中间人风险。仅在信任该订阅并接受风险时开启。',
       allowInsecureOn: '已允许不安全节点。',
       allowInsecureOff: '已隐藏不安全节点，重新开启即可恢复。',
+      ipv6: '启用 IPv6',
+      ipv6Hint: '打开后所有域名的 AAAA 解析都会启用，不只是 IPv6 节点；只有网络能正常访问 IPv6 时才开启。下次连接生效。',
+      ipv6On: '已启用 IPv6，下次连接生效。',
+      ipv6Off: '已关闭 IPv6，下次连接生效。',
       coreVerifyFailed: '内核完整性校验失败。删除该内核文件后重新连接即可重新下载。',
       coreUnverified: '正在使用 corePath / DSH_TUNNEL_CORE_PATH 指定的自定义内核，插件未校验其字节，这份二进制由你负责。',
       coreVerifiedNote: '内核完整性已通过 SHA256 校验。',
@@ -318,7 +326,7 @@ window.__ModuleLoader__.load({
 .dshtunnel-scope p{margin:0 0 4px}
 .dshtunnel-loading{display:flex;align-items:center;justify-content:center;min-height:220px;color:var(--dsw-alias-label-secondary)}
 .dshtunnel-sep{height:1px;background:var(--dsw-alias-border-l1);margin:12px 0}
-.dshtunnel-allowinsecure{flex-direction:column;align-items:stretch;gap:6px}
+.dshtunnel-allowinsecure,.dshtunnel-ipv6{flex-direction:column;align-items:stretch;gap:6px}
 .dshtunnel-switch{display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px;color:var(--dsw-alias-label-primary)}
 .dshtunnel-switch input{width:15px;height:15px;accent-color:var(--dsw-alias-brand-primary);cursor:pointer}
 .dshtunnel-switch-label{font-weight:600}
@@ -640,6 +648,15 @@ window.__ModuleLoader__.load({
         if (data) setNotice(t('directSaved'));
       }
 
+      async function toggleIpv6(next) {
+        if (connected) {
+          setError(t('updateNeedsDisconnect'));
+          return;
+        }
+        const data = await perform('ipv6', () => request('setIpv6', { ipv6: next }));
+        if (data) setNotice(next ? t('ipv6On') : t('ipv6Off'));
+      }
+
       async function toggleAllowInsecure(next) {
         if (connected) {
           setError(t('updateNeedsDisconnect'));
@@ -854,6 +871,22 @@ window.__ModuleLoader__.load({
               h('span', { className: 'dshtunnel-switch-label' }, t('allowInsecure')),
             ),
             h('span', { className: 'dshtunnel-muted' }, t('allowInsecureHint')),
+          ),
+          // IPv6 是全局开关：打开后普通域名的 AAAA 解析也会启用。让用户自己
+          // 决定，而不是由订阅里是否存在 IPv6 节点替他决定。
+          h(
+            'div',
+            { className: 'dshtunnel-meta dshtunnel-ipv6' },
+            h('label', { className: 'dshtunnel-switch' },
+              h('input', {
+                type: 'checkbox',
+                checked: snapshot.subscription.ipv6 === true,
+                disabled: connected || working,
+                onChange: (event) => toggleIpv6(event.target.checked),
+              }),
+              h('span', { className: 'dshtunnel-switch-label' }, t('ipv6')),
+            ),
+            h('span', { className: 'dshtunnel-muted' }, t('ipv6Hint')),
           ),
           snapshot.subscription.warnings?.length
             ? h(

@@ -204,3 +204,164 @@ test('expectedSha256 的 pin 都是 64 位小写 hex', () => {
     }
   }
 });
+
+test('buildConfig：ipv6 由调用方决定，不按节点自动推断', async () => {
+  // 打开 ipv6 会同时改变普通域名的 AAAA 解析，属于用户可见的取舍，不能由
+  // 「订阅里恰好有一个 IPv6 字面量节点」替他决定。默认关闭，设置页开关决定。
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 7890, apiPort: 9090, secret: 'test', cnDirect: false };
+  const nodes = [
+    { name: 'v6', type: 'vless', server: '2001:db8::1', port: 8443, uuid: '00000000-0000-4000-8000-000000000000' },
+  ];
+  assert.match(buildConfig(nodes, options).text, /^ipv6: false$/m);
+  assert.match(buildConfig(nodes, { ...options, ipv6: true }).text, /^ipv6: true$/m);
+});
+
+test('buildConfig：形状不对的 encryption 不会进入配置', async () => {
+  // 内核会因为一个坏值拒绝整份 proxies 数组，所以这一层必须兜底：YAML 订阅、
+  // 旧 state.json、调用方直接构造的节点都从这里经过，却都不经过 parseVless。
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 7890, apiPort: 9090, secret: 'test', cnDirect: false };
+  const key = 'A'.repeat(43);
+  const nodes = [
+    { name: 'bad', type: 'vless', server: 'example.com', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: 'PLACEHOLDER' },
+    { name: 'good', type: 'vless', server: 'example.net', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: `mlkem768x25519plus.native.0rtt.${key}` },
+  ];
+  const { text, droppedEncryption } = buildConfig(nodes, options);
+  assert.doesNotMatch(text, /PLACEHOLDER/);
+  assert.match(text, /mlkem768x25519plus\.native\.0rtt\.A{43}/);
+  // 调用方靠这个列表告诉用户"哪个节点的加密参数没读懂"，不能静默吞掉。
+  assert.deepEqual(droppedEncryption, ['bad']);
+});
+
+test('isIpv6LiteralServer：方括号与 zone 写法都算 IPv6 字面量', async () => {
+  const { isIpv6LiteralServer } = await import('../lib/mihomo.js');
+  assert.equal(isIpv6LiteralServer('2001:db8::1'), true);
+  assert.equal(isIpv6LiteralServer('[2001:db8::1]'), true);
+  assert.equal(isIpv6LiteralServer('fe80::1%eth0'), true);
+  assert.equal(isIpv6LiteralServer('example.com'), false);
+  assert.equal(isIpv6LiteralServer('192.0.2.1'), false);
+});
+
+test('buildConfig：encryption: none 保留，且不算"被丢弃"', async () => {
+  // 内核 NewClient 接受 "" / "none"（直接返回 nil），删掉字段无害，但把它记进
+  // droppedEncryption 会给正常节点发一条误导性的"加密参数内核不接受"警告。
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 7890, apiPort: 9090, secret: 'test', cnDirect: false };
+  const nodes = [
+    { name: 'plain', type: 'vless', server: 'example.com', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: 'none' },
+    { name: 'blank', type: 'vless', server: 'example.net', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: '   ' },
+  ];
+  const { text, droppedEncryption } = buildConfig(nodes, options);
+  assert.match(text, /encryption: none/);
+  assert.deepEqual(droppedEncryption, []);
+});
+
+test('buildConfig：encryption 为 null 时移除字段，但不报告为丢弃', async () => {
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 7890, apiPort: 9090, secret: 'test', cnDirect: false };
+  const nodes = [
+    { name: 'null-enc', type: 'vless', server: 'example.com', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: null },
+  ];
+  const { text, droppedEncryption } = buildConfig(nodes, options);
+  assert.doesNotMatch(text, /encryption:/);
+  assert.deepEqual(droppedEncryption, []);
+});
+
+test('buildConfig：方括号形式的 IPv6 server 被剥成裸地址', async () => {
+  // Clash 订阅里常见 server: "[2001:db8::1]"；内核只接受裸地址，不剥方括号会把它
+  // 当域名去解析，节点永远连不上（设置页里"打开 IPv6 即可"也就成了空头支票）。
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 7890, apiPort: 9090, secret: 'test', cnDirect: false };
+  const nodes = [
+    { name: 'v6', type: 'vless', server: '[2001:db8::1]', port: 8443, uuid: '00000000-0000-4000-8000-000000000000' },
+  ];
+  const { text } = buildConfig(nodes, options);
+  assert.match(text, /server: 2001:db8::1/);
+  assert.doesNotMatch(text, /\[2001:db8::1\]/);
+});
+
+test('isIpv6LiteralServer：IPv4-mapped 地址不算 IPv6', async () => {
+  // ::ffff:1.2.3.4 在内核里按 IPv4 拨号，ipv6:false 也能连通（已用 TCP
+  // listener 实测）。把它算成 IPv6 节点会触发一条假提示。
+  const { isIpv6LiteralServer } = await import('../lib/mihomo.js');
+  assert.equal(isIpv6LiteralServer('::ffff:1.2.3.4'), false);
+  assert.equal(isIpv6LiteralServer('[::ffff:1.2.3.4]'), false);
+  assert.equal(isIpv6LiteralServer('::ffff:7f00:1'), false);
+  assert.equal(isIpv6LiteralServer('2001:db8::1'), true);
+  assert.equal(isIpv6LiteralServer('::1'), true);
+  assert.equal(isIpv6LiteralServer('example.com'), false);
+});
+
+test('buildConfig：非 vless 节点不做 encryption 校验', async () => {
+  // encryption 是 VLESS 专属字段；trojan 上带了它内核也不会解析，删字段 + 告警
+  // 会把正常节点说成"加密参数内核不接受"。
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const nodes = [
+    { name: 'tj', type: 'trojan', server: 'example.com', port: 443, password: 'x', encryption: 'bogus' },
+    { name: 'vl', type: 'vless', server: 'example.com', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: 'bogus' },
+  ];
+  const { text, droppedEncryption } = buildConfig(nodes, { mixedPort: 7890, apiPort: 9090, secret: 's', cnDirect: false, ipv6: false });
+  assert.deepEqual(droppedEncryption, ['vl']);
+  assert.match(text, /encryption: bogus/); // trojan 的字段原样保留
+});
+
+test('buildConfig：type 归一化成小写写进配置', async () => {
+  // 内核按精确小写匹配 proxy 类型（adapter/outbound/parser.go 的 switch），
+  // `type: VLESS` 会报 `unsupport proxy type` 并让整份配置加载失败——实测
+  // vless/vmess/trojan/ss/socks5/http/hysteria2/tuic 全都如此。parseClash 会把
+  // type 归一化，但 buildConfig 还会收到来自 state.json（手工编辑、旧版本残留）
+  // 的节点，所以这一层必须自己兜底。
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 7890, apiPort: 9090, secret: 's', cnDirect: false };
+  for (const [input, expected] of [
+    ['VLESS', 'vless'],
+    ['Vless', 'vless'],
+    [' vless ', 'vless'],
+    ['Trojan', 'trojan'],
+    ['SS', 'ss'],
+    ['SOCKS5', 'socks5'],
+  ]) {
+    const { text } = buildConfig([{ name: 'n', type: input, server: 'example.com', port: 443 }], options);
+    assert.match(text, new RegExp(`^ {4}type: ${expected}$`, 'm'), input);
+  }
+});
+
+test('buildConfig：type 归一化后 encryption 兜底仍然生效', async () => {
+  // 只把 type 写进配置而不归一化，等于"摘掉了坏 encryption 却仍然被内核拒绝"——
+  // 兜底形同虚设。这里同时断言两件事：坏值被摘掉，且 type 已是内核接受的小写。
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 7890, apiPort: 9090, secret: 's', cnDirect: false };
+  for (const type of ['VLESS', 'Vless', ' vless ']) {
+    const { text, droppedEncryption } = buildConfig(
+      [{ name: 'n', type, server: 'example.com', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: 'PLACEHOLDER' }],
+      options,
+    );
+    assert.deepEqual(droppedEncryption, ['n'], type);
+    assert.doesNotMatch(text, /PLACEHOLDER/, type);
+    assert.match(text, /^ {4}type: vless$/m, type);
+  }
+});
+
+test('isIpv6LiteralServer：IPv4-mapped 的展开写法也算 IPv4', async () => {
+  const { isIpv6LiteralServer } = await import('../lib/mihomo.js');
+  assert.equal(isIpv6LiteralServer('0:0:0:0:0:ffff:1.2.3.4'), false);
+  assert.equal(isIpv6LiteralServer('0000:0000:0000:0000:0000:ffff:7f00:1'), false);
+  assert.equal(isIpv6LiteralServer('::ffff:1.2.3.4'), false);
+  assert.equal(isIpv6LiteralServer('2001:db8::1'), true);
+});
+
+test('buildConfig：只剥 IPv6 方括号，不改写 [example.com]', async () => {
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 1, apiPort: 2, secret: 's', cnDirect: false };
+  const domain = buildConfig([{ name: 'd', type: 'vless', server: '[example.com]', port: 443, uuid: '00000000-0000-4000-8000-000000000000' }], options);
+  assert.match(domain.text, /server: "?\[example\.com\]"?/);
+  const ipv6 = buildConfig([{ name: 'v', type: 'vless', server: '[::1]', port: 443, uuid: '00000000-0000-4000-8000-000000000000' }], options);
+  assert.match(ipv6.text, /server: ::1/);
+});
+
+test('buildConfig：ipv6 参数归一化为布尔', async () => {
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const { text } = buildConfig([], { mixedPort: 1, apiPort: 2, secret: 's', cnDirect: false, ipv6: 'yes' });
+  assert.match(text, /^ipv6: false$/m);
+});

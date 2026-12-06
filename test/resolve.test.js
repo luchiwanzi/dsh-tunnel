@@ -225,3 +225,12 @@ test('混合应答（真正有 IPv4 答案）不钉入', async () => {
   assert.deepEqual(pinned, []);
   assert.equal(hosts['mixed3.example'], undefined);
 });
+
+test('pinIpv6OnlyServers：方括号 IPv6 字面量不触发 DNS', async () => {
+  const { pinIpv6OnlyServers } = await import('../lib/resolve.js');
+  let calls = 0;
+  await pinIpv6OnlyServers([{ name: 'v6', type: 'vless', server: '[::1]', port: 443 }], {}, {
+    resolve: async () => { calls += 1; return [{ address: '::1' }]; },
+  });
+  assert.equal(calls, 0);
+});

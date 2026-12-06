@@ -251,3 +251,158 @@ test('警告中的节点名不携带控制字符', () => {
   assert.ok(result.nodes.length === 1);
   assert.ok(!/\p{Cc}/u.test(warning), JSON.stringify(warning));
 });
+
+test('解析 vless 节点：保留 VLESS Encryption 与 TCP+HTTP 伪装', () => {
+  // 回归用例：这两个参数以前在 URI 解析时被静默丢弃，内核于是用裸 VLESS/TCP
+  // 去握手，服务器在第一个字节断开 —— 表现为「TCP 能连、TLS 立刻断」，排查
+  // 成本远高于解析失败。服务器、UUID、密钥均为文档保留值/占位符。
+  const key = 'A'.repeat(43);
+  const uri =
+    'vless://00000000-0000-4000-8000-000000000000@[2001:db8::1]:8443' +
+    `?security=none&encryption=mlkem768x25519plus.native.0rtt.${key}` +
+    '&headerType=http&type=tcp&host=cdn.example.com#vless-http';
+  const node = parseSubscription(uriList(uri)).nodes[0];
+  assert.equal(node.network, 'http');
+  assert.equal(node.encryption, `mlkem768x25519plus.native.0rtt.${key}`);
+  assert.deepEqual(node['http-opts'], {
+    method: 'GET',
+    path: ['/'],
+    headers: { Host: ['cdn.example.com'] },
+  });
+  assert.equal(node.tls, undefined);
+});
+
+test('解析 vless 节点：未声明加密与伪装时不写入多余字段', () => {
+  const uri = 'vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls&type=tcp#plain';
+  const node = parseSubscription(uriList(uri)).nodes[0];
+  assert.equal(node.network, 'tcp');
+  assert.equal(node.encryption, undefined);
+  assert.equal(node['http-opts'], undefined);
+  assert.equal(node.tls, true);
+});
+
+test('解析 vless 节点：形状不对的 encryption 被丢弃，节点仍然保留', () => {
+  // 内核解析 proxies 时是整份数组一起校验的：一个坏 encryption 会让整份配置
+  // 被拒，用户一个节点都用不了。所以这里只保留形状合法的值，并给出提示。
+  const uri =
+    'vless://00000000-0000-4000-8000-000000000000@example.com:8443' +
+    '?security=none&encryption=PLACEHOLDER&type=tcp#bad-encryption';
+  const result = parseSubscription(uriList(uri));
+  assert.equal(result.nodes.length, 1);
+  assert.equal(result.nodes[0].encryption, undefined);
+  assert.equal(result.nodes[0].__invalidEncryption, undefined);
+  assert.ok(result.warnings.some((warning) => warning.includes('加密参数')));
+});
+
+test('解析 vless 节点：base64 的 + 被解码成空格后视为形状不对', () => {
+  // URLSearchParams 按 form-urlencoded 解析，裸 + 会变成空格，密钥当场损坏。
+  const uri =
+    'vless://00000000-0000-4000-8000-000000000000@example.com:8443' +
+    '?security=none&encryption=mlkem768x25519plus.native.0rtt.abc+def&type=tcp#plus';
+  const result = parseSubscription(uriList(uri));
+  assert.equal(result.nodes[0].encryption, undefined);
+  assert.ok(result.warnings.some((warning) => warning.includes('加密参数')));
+});
+
+test('解析 vless 节点：type=http 是 HTTP/2 传输，不是 TCP 伪装', () => {
+  const uri =
+    'vless://00000000-0000-4000-8000-000000000000@example.com:443' +
+    '?security=tls&type=http&host=cdn.example.com&path=%2Fh2#h2-node';
+  const node = parseSubscription(uriList(uri)).nodes[0];
+  assert.equal(node.network, 'h2');
+  assert.deepEqual(node['h2-opts'], { host: ['cdn.example.com'], path: '/h2' });
+  assert.equal(node['http-opts'], undefined);
+});
+
+test('解析 vless 节点：headerType=http 才是 TCP 上的 HTTP 伪装', () => {
+  const uri =
+    'vless://00000000-0000-4000-8000-000000000000@example.com:443' +
+    '?security=none&type=tcp&headerType=http&host=cdn.example.com#obfs-node';
+  const node = parseSubscription(uriList(uri)).nodes[0];
+  assert.equal(node.network, 'http');
+  assert.equal(node['h2-opts'], undefined);
+  assert.deepEqual(node['http-opts'], {
+    method: 'GET',
+    path: ['/'],
+    headers: { Host: ['cdn.example.com'] },
+  });
+});
+
+test('解析 vless 节点：h2 的 host 按逗号拆成数组', () => {
+  const uri =
+    'vless://00000000-0000-4000-8000-000000000000@example.com:443' +
+    '?security=tls&type=http&host=a.example.com,b.example.com&path=%2Fh2#h2-multi';
+  const node = parseSubscription(uriList(uri)).nodes[0];
+  assert.deepEqual(node['h2-opts'].host, ['a.example.com', 'b.example.com']);
+});
+
+test('解析 vless 节点：大写 type / headerType / security 不再退化', () => {
+  // 部分面板导出 type=HTTP、headerType=HTTP、security=TLS；原样比较会让节点
+  // 静默退化成 TCP（或丢失 TLS），表现是"连上就断"而不是报错。
+  const h2 = parseSubscription(
+    uriList('vless://00000000-0000-4000-8000-000000000000@example.com:443?security=TLS&type=HTTP&host=cdn.example.com&path=%2Fh2#h2-upper'),
+  ).nodes[0];
+  assert.equal(h2.network, 'h2');
+  assert.equal(h2.tls, true);
+
+  const obfs = parseSubscription(
+    uriList('vless://00000000-0000-4000-8000-000000000000@example.com:443?security=none&type=TCP&headerType=HTTP&host=cdn.example.com#obfs-upper'),
+  ).nodes[0];
+  assert.equal(obfs.network, 'http');
+  assert.deepEqual(obfs['http-opts'].headers, { Host: ['cdn.example.com'] });
+
+  const ws = parseSubscription(
+    uriList('vless://00000000-0000-4000-8000-000000000000@example.com:443?security=none&type=WS&path=%2Fws#ws-upper'),
+  ).nodes[0];
+  assert.equal(ws.network, 'ws');
+  assert.equal(ws['ws-opts'].path, '/ws');
+});
+
+test('解析 vless 节点：h2 默认 host 对 IPv6 字面量补方括号', () => {
+  // :authority 里的 IPv6 必须写成 [addr]，否则 2001:db8::1 会被按最后一个冒号
+  // 拆成 host + port。
+  const node = parseSubscription(
+    uriList('vless://00000000-0000-4000-8000-000000000000@[2001:db8::1]:443?security=none&type=http#h2v6'),
+  ).nodes[0];
+  assert.deepEqual(node['h2-opts'].host, ['[2001:db8::1]']);
+});
+
+test('解析 vless 节点：TCP 伪装的 Host 头按逗号拆分', () => {
+  const node = parseSubscription(
+    uriList('vless://00000000-0000-4000-8000-000000000000@example.com:443?security=none&type=tcp&headerType=http&host=a.com,b.com#obfs'),
+  ).nodes[0];
+  assert.deepEqual(node['http-opts'].headers, { Host: ['a.com', 'b.com'] });
+});
+
+test('解析 vless 节点：多 host 时 SNI 只取第一个', () => {
+  const node = parseSubscription(
+    uriList('vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls&type=http&host=a.com,b.com#sni'),
+  ).nodes[0];
+  assert.equal(node.servername, 'a.com');
+  assert.deepEqual(node['h2-opts'].host, ['a.com', 'b.com']);
+});
+
+test('解析 vless 节点：headerType=http 只在 tcp 上生效', () => {
+  // type=kcp / quic 不能被改写成 HTTP 伪装，否则传输方式被静默换掉。
+  const node = parseSubscription(
+    uriList('vless://00000000-0000-4000-8000-000000000000@example.com:443?security=none&type=kcp&headerType=http#kcp'),
+  ).nodes[0];
+  assert.equal(node.network, 'kcp');
+  assert.equal(node['http-opts'], undefined);
+});
+
+test('解析 trojan 节点：type=http 映射为 h2', () => {
+  const node = parseSubscription(uriList('trojan://pw@example.com:443?type=http&host=a.com,b.com#tj-h2')).nodes[0];
+  assert.equal(node.network, 'h2');
+  assert.deepEqual(node['h2-opts'].host, ['a.com', 'b.com']);
+});
+
+test('解析 vless 节点：encryption 的 none 大小写变体不触发警告', () => {
+  for (const enc of ['NONE', 'None']) {
+    const node = parseSubscription(
+      uriList(`vless://00000000-0000-4000-8000-000000000000@example.com:443?security=none&encryption=${enc}#n`),
+    ).nodes[0];
+    assert.equal(node.encryption, 'none', enc);
+    assert.notEqual(node.__invalidEncryption, true, enc);
+  }
+});
