@@ -242,3 +242,28 @@ test('isIpv6LiteralServer：方括号与 zone 写法都算 IPv6 字面量', asyn
   assert.equal(isIpv6LiteralServer('example.com'), false);
   assert.equal(isIpv6LiteralServer('192.0.2.1'), false);
 });
+
+test('buildConfig：encryption: none 保留，且不算"被丢弃"', async () => {
+  // 内核 NewClient 接受 "" / "none"（直接返回 nil），删掉字段无害，但把它记进
+  // droppedEncryption 会给正常节点发一条误导性的"加密参数内核不接受"警告。
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 7890, apiPort: 9090, secret: 'test', cnDirect: false };
+  const nodes = [
+    { name: 'plain', type: 'vless', server: 'example.com', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: 'none' },
+    { name: 'blank', type: 'vless', server: 'example.net', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: '   ' },
+  ];
+  const { text, droppedEncryption } = buildConfig(nodes, options);
+  assert.match(text, /encryption: none/);
+  assert.deepEqual(droppedEncryption, []);
+});
+
+test('buildConfig：encryption 为 null 时移除字段，但不报告为丢弃', async () => {
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const options = { mixedPort: 7890, apiPort: 9090, secret: 'test', cnDirect: false };
+  const nodes = [
+    { name: 'null-enc', type: 'vless', server: 'example.com', port: 443, uuid: '00000000-0000-4000-8000-000000000000', encryption: null },
+  ];
+  const { text, droppedEncryption } = buildConfig(nodes, options);
+  assert.doesNotMatch(text, /encryption:/);
+  assert.deepEqual(droppedEncryption, []);
+});

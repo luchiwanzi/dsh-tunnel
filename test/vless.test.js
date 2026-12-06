@@ -28,8 +28,6 @@ test('encryption：内核接受的形状原样保留', () => {
 test('encryption：内核拒绝的形状被丢弃', () => {
   const rejected = [
     'PLACEHOLDER',
-    '', // 空
-    'none',
     `mlkem768x25519plus.native.600s.${KEY32}`, // 服务端 decryption 的票据时长
     `mlkem768x25519plus.native.0rtt.${SHORT}`, // 解码 15 字节
     `mlkem768x25519plus.native.0rtt.${'A'.repeat(1580)}`, // 解码 1185 字节
@@ -42,6 +40,16 @@ test('encryption：内核拒绝的形状被丢弃', () => {
   for (const value of rejected) {
     assert.equal(sanitizeVlessEncryption(value), undefined, String(value));
   }
+});
+
+test('encryption：none 与空值都是"不加密"，不算非法', () => {
+  // 内核 NewClient 对 "" / "none" 直接返回 nil,nil，这是合法写法。把它们判成
+  // "形状不对"会让正常节点收到一条误导性的"加密参数内核不接受"警告。
+  assert.equal(sanitizeVlessEncryption('none'), 'none');
+  assert.equal(sanitizeVlessEncryption(''), 'none');
+  assert.equal(sanitizeVlessEncryption('   '), 'none');
+  assert.equal(sanitizeVlessEncryption(null), undefined);
+  assert.equal(sanitizeVlessEncryption(undefined), undefined);
 });
 
 test('encryption：padding 段不改变原值', () => {
