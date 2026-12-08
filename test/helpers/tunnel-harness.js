@@ -1,0 +1,92 @@
+// 测试脚手架：每个用例在**独立 worker 线程**里启动插件，通过消息驱动 HTTP API。
+//
+// 为什么必须隔离：index.js 的 runtime 是模块级单例，lib/mihomo.js 的 DATA_DIR
+// 在 import 时求值一次。同线程里连起两个实例，第二个会读到第一个的状态 ——
+// 表现为「单独跑通过、一起跑就挂」，且挂得毫无道理。
+//
+// 为什么用 worker 而不是 child_process：子进程的管道 stdio 在受限沙箱里会
+// 被拒绝（spawn EPERM）。worker 有独立的模块图与全局环境，隔离效果足够。
+import { Worker } from 'node:worker_threads';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import os from 'node:os';
+import path from 'node:path';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.dirname(path.dirname(here));
+const entryPath = path.join(here, 'worker-entry.js');
+
+let seq = 0;
+
+export const demoNode = {
+  name: 'demo', type: 'ss', server: '127.0.0.1', port: 8388,
+  cipher: 'aes-128-gcm', password: 'x',
+};
+
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export async function boot({
+  nodes = [demoNode],
+  autoConnect = false,
+  mutateState = null,
+} = {}) {
+  seq += 1;
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-w' + seq + '-'));
+  const stateFile = path.join(dir, 'state.json');
+
+  const seed = {
+    version: 1, subscriptionUrl: '', nodes, selected: nodes[0]?.name ?? '', updatedAt: null,
+    format: 'yaml', warnings: [], userinfo: null, hosts: {}, allowInsecure: false,
+    ipv6: false, directHosts: [], autoConnect,
+  };
+  if (typeof mutateState === 'function') mutateState(seed);
+  await writeFile(stateFile, JSON.stringify(seed, null, 2));
+
+  const worker = new Worker(entryPath, {
+    workerData: { dir, entry: path.join(root, 'index.js') },
+  });
+
+  let nextId = 1;
+  const pending = new Map();
+
+  worker.on('message', (msg) => {
+    if (msg.ready) { pending.get(0)?.resolve(msg); return; }
+    const waiter = pending.get(msg.id);
+    if (!waiter) return;
+    pending.delete(msg.id);
+    if (msg.error) waiter.reject(new Error(msg.error));
+    else waiter.resolve(msg.result);
+  });
+  worker.on('error', (error) => {
+    for (const waiter of pending.values()) waiter.reject(error);
+    pending.clear();
+  });
+
+  const ready = new Promise((resolve, reject) => {
+    pending.set(0, { resolve, reject });
+    setTimeout(() => reject(new Error('worker 启动超时')), 20000).unref?.();
+  });
+  await ready;
+  await delay(250);  // 让 loadState 落定
+
+  const send = (msg, timeoutMs = 40000) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error('worker 无响应: ' + JSON.stringify(msg).slice(0, 80)));
+    }, timeoutMs);
+    pending.set(id, {
+      resolve: (v) => { clearTimeout(timer); resolve(v); },
+      reject: (e) => { clearTimeout(timer); reject(e); },
+    });
+    worker.postMessage({ id, ...msg });
+  });
+
+  const call = (body) => send({ body });
+  const state = async () => (await call({ action: 'state' })).state;
+  const disk = async () => JSON.parse(await readFile(stateFile, 'utf8'));
+  const wait = (ms) => send({ type: 'sleep', ms }, ms + 10000);
+  const kill = () => { worker.terminate().catch(() => {}); };
+
+  return { call, state, disk, wait, kill, dir, stateFile };
+}
