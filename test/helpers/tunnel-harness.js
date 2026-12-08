@@ -43,7 +43,7 @@ export async function boot({
   await writeFile(stateFile, JSON.stringify(seed, null, 2));
 
   const worker = new Worker(entryPath, {
-    workerData: { dir, entry: path.join(root, 'index.js') },
+    workerData: { dir, entry: path.join(root, process.env.TUNNEL_ENTRY || 'index.js') },
   });
 
   let nextId = 1;
@@ -83,10 +83,12 @@ export async function boot({
   });
 
   const call = (body) => send({ body });
+  /** 同一 tick 内并发发出多个请求，用于制造真实的队列竞态。 */
+  const callBatch = (bodies) => send({ batch: bodies }, 60000);
   const state = async () => (await call({ action: 'state' })).state;
   const disk = async () => JSON.parse(await readFile(stateFile, 'utf8'));
   const wait = (ms) => send({ type: 'sleep', ms }, ms + 10000);
   const kill = () => { worker.terminate().catch(() => {}); };
 
-  return { call, state, disk, wait, kill, dir, stateFile };
+  return { call, callBatch, state, disk, wait, kill, dir, stateFile };
 }
