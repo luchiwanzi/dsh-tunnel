@@ -120,6 +120,11 @@ window.__ModuleLoader__.load({
       directSaved: 'Direct list updated.',
       directNeedsDisconnect: 'Disconnect before changing the direct list.',
       directNote: 'Changes apply on the next connection.',
+      autoConnect: 'Auto-connect',
+      autoConnectHint: 'When on, DSH reconnects with the selected node every time it starts. This switch is yours alone: connecting or disconnecting does not change it.',
+      autoConnectOn: 'Auto-connect enabled. DSH will connect on the next start.',
+      autoConnectOff: 'Auto-connect disabled. DSH will start direct next time.',
+      autoConnectNote: 'Off by default. When on, DSH connects automatically at every start; connecting or disconnecting now does not change this switch.',
     };
 
     const zh = {
@@ -234,6 +239,11 @@ window.__ModuleLoader__.load({
       directSaved: '直连名单已更新。',
       directNeedsDisconnect: '请先断开连接，再修改直连名单。',
       directNote: '下次连接时生效。',
+      autoConnect: '自动连接',
+      autoConnectHint: '开启后，每次打开 DSH 都会用当前节点自动连接。这个开关只由你手动控制，连接或断开都不会改变它。',
+      autoConnectOn: '已开启自动连接，下次打开 DSH 会自动连接。',
+      autoConnectOff: '已关闭自动连接，下次打开 DSH 保持直连。',
+      autoConnectNote: '默认关闭。开启后每次打开 DSH 都会自动连接；手动连接或断开不会改变这个开关。',
     };
 
     const CSS = `
@@ -254,8 +264,9 @@ window.__ModuleLoader__.load({
 .dshtunnel-badge.error .dshtunnel-dot{background:var(--dsw-alias-state-error-primary)}
 @keyframes dshtunnel-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}
 .dshtunnel-card{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:14px;padding:18px;margin-top:14px}
-.dshtunnel-hero{display:flex;gap:18px;align-items:stretch;justify-content:space-between;background:var(--dsw-alias-bg-layer-1)}
-.dshtunnel-hero-copy{min-width:0;flex:1}
+.dshtunnel-hero{display:flex;flex-wrap:wrap;gap:18px;align-items:stretch;justify-content:space-between;background:var(--dsw-alias-bg-layer-1)}
+.dshtunnel-hero-copy{min-width:0;flex:1 1 260px}
+.dshtunnel-hero-copy .dshtunnel-eyebrow,.dshtunnel-hero-copy .dshtunnel-hero-line{white-space:nowrap}
 .dshtunnel-eyebrow{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--dsw-alias-label-secondary)}
 .dshtunnel-hero-line{display:flex;align-items:center;gap:9px;margin-top:7px;font-size:18px;font-weight:650;letter-spacing:-.01em}
 .dshtunnel-orb{width:10px;height:10px;border-radius:50%;background:var(--dsw-alias-state-idle-primary);flex:none}
@@ -267,7 +278,13 @@ window.__ModuleLoader__.load({
 .dshtunnel-fact{min-width:110px}
 .dshtunnel-fact-label{font-size:11px;color:var(--dsw-alias-label-secondary);margin-bottom:2px}
 .dshtunnel-fact-value{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px}
-.dshtunnel-hero-actions{display:flex;flex-direction:column;justify-content:center;gap:8px;min-width:132px}
+.dshtunnel-hero-actions{display:flex;flex-direction:column;justify-content:center;gap:8px;width:132px;flex:none}
+.dshtunnel-hero-actions .dshtunnel-btn{width:100%}
+.dshtunnel-autoconnect{display:flex;align-items:center;justify-content:center;gap:6px;cursor:pointer;font-size:12px;color:var(--dsw-alias-label-primary);user-select:none;white-space:nowrap}
+.dshtunnel-autoconnect input{width:14px;height:14px;flex:none;accent-color:var(--dsw-alias-brand-primary);cursor:pointer;margin:0}
+.dshtunnel-autoconnect input:disabled{cursor:not-allowed;opacity:.55}
+.dshtunnel-autoconnect-label{font-weight:600}
+.dshtunnel-autoconnect-note{flex:0 0 100%;margin:0;padding-top:12px;border-top:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary);font-size:11px;line-height:1.5}
 .dshtunnel-btn{appearance:none;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);height:36px;padding:0 14px;border-radius:10px;font:inherit;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;transition:background .15s ease,border-color .15s ease,opacity .15s ease}
 .dshtunnel-btn:hover:not(:disabled){background:var(--dsw-alias-bg-overlay)}
 .dshtunnel-btn:disabled{opacity:1;cursor:not-allowed;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2)}
@@ -331,9 +348,12 @@ window.__ModuleLoader__.load({
 .dshtunnel-switch input{width:15px;height:15px;accent-color:var(--dsw-alias-brand-primary);cursor:pointer}
 .dshtunnel-switch-label{font-weight:600}
 @media (max-width:640px){
-  .dshtunnel-hero{flex-direction:column}
-  .dshtunnel-hero-actions{flex-direction:row;min-width:0}
-  .dshtunnel-hero-actions .dshtunnel-btn{flex:1}
+  .dshtunnel-hero{flex-direction:column;align-items:stretch}
+  /* 纵向布局里 flex:1 是「纵向拉伸」，会把文案区撑满整张卡片、把按钮挤到底部。 */
+  .dshtunnel-hero-copy{flex:none}
+  .dshtunnel-hero-actions{flex-direction:row;flex-wrap:wrap;width:100%;flex:none;gap:8px}
+  .dshtunnel-hero-actions .dshtunnel-btn{flex:1 1 0;width:auto;min-width:0;padding:0 8px}
+  .dshtunnel-autoconnect{flex:1 1 100%;justify-content:flex-start;order:3}
   .dshtunnel-inputrow{flex-direction:column;align-items:stretch}
   .dshtunnel-inputrow .dshtunnel-btn{width:100%}
   .dshtunnel-facts{gap:10px 16px}
@@ -657,6 +677,11 @@ window.__ModuleLoader__.load({
         if (data) setNotice(next ? t('ipv6On') : t('ipv6Off'));
       }
 
+      async function toggleAutoConnect(next) {
+        const data = await perform('autoConnect', () => request('setAutoConnect', { autoConnect: next }));
+        if (data) setNotice(next ? t('autoConnectOn') : t('autoConnectOff'));
+      }
+
       async function toggleAllowInsecure(next) {
         if (connected) {
           setError(t('updateNeedsDisconnect'));
@@ -758,7 +783,28 @@ window.__ModuleLoader__.load({
               { type: 'button', className: 'dshtunnel-btn', disabled: working || !connected, onClick: testExit },
               busy === 'test' ? t('testingExit') : t('testExit'),
             ),
+            // 自动连接：跟随「上次退出时的连接状态」。放在测试出口下面，
+            // 因为它和上面两个按钮是同一件事（这次连不连），不是订阅配置。
+            h(
+              'label',
+              {
+                className: 'dshtunnel-autoconnect',
+                key: 'auto-connect',
+                title: t('autoConnectHint'),
+              },
+              h('input', {
+                type: 'checkbox',
+                checked: snapshot.subscription.autoConnect === true,
+                disabled: working,
+                onChange: (event) => toggleAutoConnect(event.target.checked),
+                'aria-label': t('autoConnect'),
+              }),
+              h('span', { className: 'dshtunnel-autoconnect-label' }, t('autoConnect')),
+            ),
           ),
+          // 说明文字放在整张卡片底部、横跨整行：塞进上面那列会把按钮一起
+          // 撑宽（列宽由最宽的子元素决定），用户看到的就是两个巨大的按钮。
+          h('p', { className: 'dshtunnel-autoconnect-note' }, t('autoConnectNote')),
         ),
 
         error
