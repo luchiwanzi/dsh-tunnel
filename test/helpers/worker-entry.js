@@ -38,6 +38,20 @@ function call(body) {
 }
 
 parentPort.on('message', async (msg) => {
+  // 同一 tick 内并发发出多个请求。
+  //
+  // 为什么要专门留这个入口：每条 message 是独立事件，微任务队列会在两条之间
+  // 排空 —— 分别 post 两次「连接」时，第一条往往已经在第二条被处理前跑完了，
+  // 根本构不成并发，测不出队列竞态。
+  if (msg.batch) {
+    try {
+      const results = await Promise.all(msg.batch.map((body) => call(body)));
+      parentPort.postMessage({ id: msg.id, result: results });
+    } catch (error) {
+      parentPort.postMessage({ id: msg.id, error: String(error?.message ?? error) });
+    }
+    return;
+  }
   if (msg.type === 'sleep') {
     await new Promise((r) => setTimeout(r, msg.ms));
     parentPort.postMessage({ id: msg.id, result: { ok: true } });
