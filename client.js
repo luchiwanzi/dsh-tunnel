@@ -123,7 +123,7 @@ window.__ModuleLoader__.load({
       autoConnect: 'Auto-connect',
       autoConnectHint: 'When on, DSH reconnects with the selected node every time it starts. This switch is yours alone: connecting or disconnecting does not change it.',
       autoConnectOn: 'Auto-connect enabled. DSH will connect on the next start.',
-      autoConnectOff: 'Auto-connect disabled. DSH will start direct next time.',
+      autoConnectOff: 'Auto-connect disabled. DSH will start disconnected next time.',
       autoConnectNote: 'Off by default. When on, DSH connects automatically at every start; connecting or disconnecting now does not change this switch.',
     };
 
@@ -242,7 +242,7 @@ window.__ModuleLoader__.load({
       autoConnect: '自动连接',
       autoConnectHint: '开启后，每次打开 DSH 都会用当前节点自动连接。这个开关只由你手动控制，连接或断开都不会改变它。',
       autoConnectOn: '已开启自动连接，下次打开 DSH 会自动连接。',
-      autoConnectOff: '已关闭自动连接，下次打开 DSH 保持直连。',
+      autoConnectOff: '已关闭自动连接，下次打开 DSH 为未连接状态。',
       autoConnectNote: '默认关闭。开启后每次打开 DSH 都会自动连接；手动连接或断开不会改变这个开关。',
     };
 
@@ -266,9 +266,10 @@ window.__ModuleLoader__.load({
 .dshtunnel-card{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:14px;padding:18px;margin-top:14px}
 .dshtunnel-hero{display:flex;flex-wrap:wrap;gap:18px;align-items:stretch;justify-content:space-between;background:var(--dsw-alias-bg-layer-1)}
 .dshtunnel-hero-copy{min-width:0;flex:1 1 260px}
-.dshtunnel-hero-copy .dshtunnel-eyebrow,.dshtunnel-hero-copy .dshtunnel-hero-line{white-space:nowrap}
+.dshtunnel-hero-copy .dshtunnel-eyebrow{white-space:nowrap}
 .dshtunnel-eyebrow{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--dsw-alias-label-secondary)}
-.dshtunnel-hero-line{display:flex;align-items:center;gap:9px;margin-top:7px;font-size:18px;font-weight:650;letter-spacing:-.01em}
+.dshtunnel-hero-line{display:flex;align-items:flex-start;gap:9px;margin-top:7px;font-size:18px;font-weight:650;letter-spacing:-.01em;overflow-wrap:anywhere}
+.dshtunnel-hero-line .dshtunnel-orb{margin-top:7px}
 .dshtunnel-orb{width:10px;height:10px;border-radius:50%;background:var(--dsw-alias-state-idle-primary);flex:none}
 .dshtunnel-orb.on{background:var(--dsw-alias-state-success-primary)}
 .dshtunnel-orb.busy{background:var(--dsw-alias-state-warn-primary);animation:dshtunnel-pulse 1.2s ease-in-out infinite}
@@ -783,8 +784,8 @@ window.__ModuleLoader__.load({
               { type: 'button', className: 'dshtunnel-btn', disabled: working || !connected, onClick: testExit },
               busy === 'test' ? t('testingExit') : t('testExit'),
             ),
-            // 自动连接：跟随「上次退出时的连接状态」。放在测试出口下面，
-            // 因为它和上面两个按钮是同一件事（这次连不连），不是订阅配置。
+            // 自动连接开关：只由用户手动控制，连接/断开都不会改写它。
+            // 放在测试出口下面，因为它是「要不要连」这件事，不是订阅配置。
             h(
               'label',
               {
