@@ -1,0 +1,53 @@
+// 在独立 worker 线程里启动插件实例。
+//
+// 用 worker 而不是 child_process：子进程的管道 stdio 在受限沙箱里会被
+// 拒绝（spawn EPERM），而 worker 有自己的模块图与全局环境 —— 对隔离
+// 来说足够，且不会触发那层限制。
+import { parentPort, workerData } from 'node:worker_threads';
+import { Readable } from 'node:stream';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+process.env.DSH_TUNNEL_DATA_DIR = workerData.dir;
+
+let apiHandler = null;
+const ctx = {
+  logger: { info: () => {}, warn: () => {}, error: () => {} },
+  effect(fn) { const d = fn(); return () => { if (typeof d === 'function') d(); }; },
+  webServer: { register({ handler }) { apiHandler = handler; return () => {}; } },
+  tools: { register() { return () => {}; } },
+  connection: { requestRejection: () => undefined },
+  subprocess: { spawn() { throw new Error('测试桩不应启动内核'); } },
+};
+
+const mod = await import(pathToFileURL(path.resolve(workerData.entry)).href);
+mod.apply(ctx, { corePath: 'C:/nonexistent/mihomo.exe' });
+
+function call(body) {
+  return new Promise((resolve) => {
+    const payload = Buffer.from(JSON.stringify(body));
+    const req = Readable.from([payload]);
+    req.method = 'POST';
+    req.headers = { 'content-type': 'application/json', 'content-length': String(payload.length) };
+    const res = {
+      statusCode: 200, headersSent: false, setHeader() {},
+      end(text) { this.headersSent = true; resolve(JSON.parse(text)); },
+    };
+    apiHandler(req, res);
+  });
+}
+
+parentPort.on('message', async (msg) => {
+  if (msg.type === 'sleep') {
+    await new Promise((r) => setTimeout(r, msg.ms));
+    parentPort.postMessage({ id: msg.id, result: { ok: true } });
+    return;
+  }
+  try {
+    const result = await call(msg.body);
+    parentPort.postMessage({ id: msg.id, result });
+  } catch (error) {
+    parentPort.postMessage({ id: msg.id, error: String(error?.message ?? error) });
+  }
+});
+parentPort.postMessage({ id: 0, ready: true });
