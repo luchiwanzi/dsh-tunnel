@@ -120,14 +120,18 @@ const runtime = {
    */
   cancelRequested: false,
   /**
-   * 「取消代号」：每次 teardown 递增一次。
+   * 「用户主动断开」的代号，**只在 disconnectInternal 里**递增。
    *
    * 排队中的连接只凭 cancelRequested 判断是不行的 —— connectInternal 一开始
    * 就会把它重置为 false，于是「用户在排队期间点了断开」这件事被抹掉，队列
-   * 一空照样把内核拉起来。入队时记下当时的代号，真正开跑时再比一次：只要
-   * 中间发生过 teardown，代号就对不上，这条排队任务必须作废。
+   * 一空照样把内核拉起来。入队时记下当时的代号，真正开跑时再比一次。
+   *
+   * 关键：失败清理、内核崩溃、插件卸载也都会走 teardownRuntime，它们**不是**
+   * 用户的停止意图。曾经把这个计数放在 teardownRuntime 里，后果是第一次连接
+   * 失败（比如内核路径写错）之后，队列里排着的第二次连接直接报「连接已取消」，
+   * 连试都不试 —— 用户连点两次「连接」就会撞上。
    */
-  cancelEpoch: 0,
+  userDisconnectEpoch: 0,
   /**
    * 内核二进制是否已通过 SHA256 pin 校验。
    *
@@ -185,7 +189,7 @@ export function apply(ctx, config = {}) {
   runtime.cancelRequested = false;
   // 每个实例都从 0 重新计数：漏了这一行，上一个实例留下的大代号会让本实例
   // 入队的连接一开跑就"代号不匹配"，自动连接永远连不上。
-  runtime.cancelEpoch = 0;
+  runtime.userDisconnectEpoch = 0;
   runtime.coreVerified = null;
   runtime.exitState = null;
   runtime.proxyDispose = null;
@@ -294,9 +298,9 @@ export function apply(ctx, config = {}) {
             return { ok: true, message: statusMessage() };
           }
           if (action === 'connect') {
-            // 代号必须在**入队这一刻**读走：写成 () => connectInternal(runtime.cancelEpoch)
+            // 代号必须在**入队这一刻**读走：写成 () => connectInternal(runtime.userDisconnectEpoch)
             // 会在执行时才取值，那时已经是被 teardown 递增过的新代号，判断永远成立。
-            const epoch = runtime.cancelEpoch;
+            const epoch = runtime.userDisconnectEpoch;
             await enqueue(() => connectInternal(epoch));
             return { ok: true, message: statusMessage() };
           }
@@ -677,7 +681,7 @@ async function dispatch(action, message) {
   }
   if (action === 'connect') {
     // 把入队这一刻的取消代号带上：排队期间用户点了断开，这条任务就该作废。
-    const epoch = runtime.cancelEpoch;
+    const epoch = runtime.userDisconnectEpoch;
     await enqueue(() => connectInternal(epoch));
     return { state: publicState() };
   }
@@ -729,9 +733,13 @@ async function dispatch(action, message) {
     return { state: publicState() };
   }
   if (action === 'setAutoConnect') {
-    await enqueue(async () => {
-      await rememberAutoConnect(message.autoConnect === true);
-    });
+    // 刻意**不**走 enqueue。
+    //
+    // 这个开关不碰运行时，只写一个偏好；排队会把它拖在慢订阅/收尾后面 ——
+    // 用户勾了一下，界面没反应，1 秒后磁盘还是旧值；更糟的是「关掉自动连接
+    // 后退出」，请求还在队列里没落盘，重启又按旧值连上了。
+    // 与之相对，setIpv6 必须排队：它要和正在跑的内核保持一致。
+    await rememberAutoConnect(message.autoConnect === true);
     return { state: publicState() };
   }
   if (action === 'setIpv6') {
@@ -1009,13 +1017,20 @@ function scheduleAutoConnect() {
   if (runtime.connected) return;
   // 没有可连接的节点就别开——启动时弹一条"请先填写订阅"毫无意义。
   if (activeNodes().length === 0) return;
+  // 代号必须在**安排这一刻**读走。
+  //
+  // 写进下面的回调里就晚了一步：用户在这 1.2 秒里点了断开，回调读到的已经是
+  // 递增后的新值，比对永远成立，自动连接照样发起 —— 界面明明回到 idle，几秒
+  // 后又自己连上了。
+  const epoch = runtime.userDisconnectEpoch;
   // 延后一拍再连：apply() 期间 webServer / subprocess 刚注册好，立刻
   // 拉内核容易撞上宿主还在初始化的窗口。unref 保证它不会拖住宿主退出。
   const timer = setTimeout(() => {
     if (runtime.disposed || runtime.connected || state.autoConnect !== true) return;
+    // 这 1.2 秒里用户点过断开，就别再连了。
+    if (epoch !== runtime.userDisconnectEpoch) return;
     // 走 enqueue：自动连接与用户点击共用同一条串行队列，不会两个内核
     // 同时被拉起来。
-    const epoch = runtime.cancelEpoch;
     enqueue(() => connectInternal(epoch)).catch((error) => {
       // 启动期没有界面可弹窗，只落日志；状态页仍会显示 lastError。
       const logger = hostContext?.logger;
@@ -1033,7 +1048,7 @@ function scheduleAutoConnect() {
  */
 async function connectInternal(epoch) {
   if (runtime.disposed) throw new Error('插件已卸载');
-  if (typeof epoch === 'number' && epoch !== runtime.cancelEpoch) throw new Error('连接已取消');
+  if (typeof epoch === 'number' && epoch !== runtime.userDisconnectEpoch) throw new Error('连接已取消');
   if (runtime.connected) return publicState();
   if (runtime.proxyDispose !== null || runtime.coreHandle !== null) await teardownRuntime();
 
@@ -1341,6 +1356,9 @@ async function resolveProxyServers(nodes, storedHosts) {
 }
 
 async function disconnectInternal() {
+  // 用户亲手点断开：让所有排队中的连接作废，包括还没到点的启动自动连接。
+  // 这是**唯一**递增点 —— 失败清理不算用户意图（见 teardownRuntime 注释）。
+  runtime.userDisconnectEpoch += 1;
   setPhase('stopping');
   await teardownRuntime();
   runtime.lastError = null;
@@ -1354,8 +1372,12 @@ async function disconnectInternal() {
 async function teardownRuntime() {
   runtime.stopping = true;
   runtime.generation += 1;
-  // 让所有还在队列里排队的连接作废（见 runtime.cancelEpoch）。
-  runtime.cancelEpoch += 1;
+  // 这里**不**递增 userDisconnectEpoch。
+  //
+  // 这个函数同时被「用户断开」「连接失败清理」「内核崩溃」「插件卸载」调用，
+  // 只有第一种是用户的停止意图。放在这里递增，会让一次失败把队列里别人的
+  // 连接一起判成「已取消」—— 用户什么都没点，却看到"取消"。
+  // 递增点只在 disconnectInternal（见那里）。
   // 记下"用户要求停止"这件事本身，而不是只留下一个会被置空的 AbortSignal。
   runtime.cancelRequested = true;
   // A disconnect mid-connect must stop the geodata download in its tracks; the
