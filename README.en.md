@@ -164,7 +164,7 @@ The **Auto-connect** switch below **Test exit** is **off by default**:
 | Switch | Next DSH start |
 |---|---|
 | ticked | connects automatically (same node) |
-| cleared | stays direct; no connection attempt |
+| cleared | no auto-connect; DSH starts disconnected |
 
 Deliberate details:
 
