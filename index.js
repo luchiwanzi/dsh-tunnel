@@ -55,12 +55,21 @@ const MAX_SUBSCRIPTION_BYTES = 6 * 1024 * 1024;
  */
 const BODY_READ_TIMEOUT_MS = 30_000;
 const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
+/**
+ * 启动后延迟多久尝试自动连接。
+ *
+ * 留出宿主把 webServer / subprocess / connection 注册完的时间；太早拉内核
+ * 会撞上宿主自己的初始化，表现为一条看起来毫无道理的失败。
+ */
+const AUTO_CONNECT_DELAY_MS = 1_200;
 
 /** Node URIs pasted straight into the subscription box, one per line. */
 const NODE_URI = /^(?:ss|vmess|trojan|vless|hysteria2|hy2|tuic|socks|socks5|socks5h):\/\//i;
 const EGRESS_URLS = ['https://ifconfig.me/ip', 'https://api.ipify.org?format=json', 'https://ipinfo.io/ip'];
 const DELAY_URL = 'https://www.gstatic.com/generate_204';
-/** @type {{subscriptionUrl:string,nodes:Array<Record<string, unknown>>,selected:string,updatedAt:string|null,format:string|null,warnings:string[],userinfo:Record<string,number>|null,hosts:Record<string,string>,ipv6:boolean}} */
+/**
+ * @type {{subscriptionUrl:string,nodes:Array<Record<string, unknown>>,selected:string,updatedAt:string|null,format:string|null,warnings:string[],userinfo:Record<string,number>|null,hosts:Record<string,string>,allowInsecure:boolean,ipv6:boolean,directHosts:string[],autoConnect:boolean}}
+ */
 let state = {
   subscriptionUrl: '',
   nodes: [],
@@ -73,6 +82,14 @@ let state = {
   allowInsecure: false,
   ipv6: false,
   directHosts: [],
+  /**
+   * 自动连接：记住「上次关闭 DSH 时的连接状态」，下次打开 DSH 自动恢复。
+   *
+   * 它记的是**用户的意图**，不是进程的实时状态 —— 连接失败（比如网络还没
+   * 就绪）时不能被清成 false，否则一次失败就把开关永久关掉，用户再也等不到
+   * 自动重连。只有用户自己点连接/断开才会改写它。
+   */
+  autoConnect: false,
 };
 
 const runtime = {
@@ -175,6 +192,8 @@ export function apply(ctx, config = {}) {
     // it from disk a moment later; the empty array here is what keeps the shape
     // valid in between.
     directHosts: [],
+    // 自动连接同理：这里先置 false，真正的值由 loadState 从磁盘读回。
+    autoConnect: false,
   };
   shutdownPromise = undefined;
   taskQueue = Promise.resolve();
@@ -185,11 +204,16 @@ export function apply(ctx, config = {}) {
     if (logger && typeof logger[level] === 'function') logger[level](`tunnel: ${message}`);
   };
 
-  ready = loadState().catch((error) => {
-    runtime.lastError = `读取本地状态失败：${errorMessage(error)}`;
-    runtime.phase = 'error';
-    log('warn', runtime.lastError);
-  });
+  ready = loadState()
+    .then(() => {
+      // 必须在 loadState 之后：state.autoConnect 是从磁盘读回来的。
+      scheduleAutoConnect();
+    })
+    .catch((error) => {
+      runtime.lastError = `读取本地状态失败：${errorMessage(error)}`;
+      runtime.phase = 'error';
+      log('warn', runtime.lastError);
+    });
 
   ctx.effect(
     () => ctx.webServer.register({ kind: 'exact', path: API_PATH, handler: (req, res) => handleApi(ctx, req, res) }),
@@ -359,6 +383,9 @@ async function loadState() {
   state.directHosts = Array.isArray(parsed.directHosts)
     ? parsed.directHosts.filter((item) => typeof item === 'string' && item.trim() !== '').slice(0, 200)
     : [];
+  // 只有明确的 true 才算「开启」：旧版本没有这个字段，缺省即关闭，
+  // 升级上来的用户不会因为我们读错一个 undefined 就在启动时被连上代理。
+  state.autoConnect = parsed.autoConnect === true;
   // 用 activeNodes()：被安全策略隐藏的节点不能当默认选中项。
   const loadable = activeNodes();
   if (!loadable.some((node) => node.name === state.selected)) state.selected = loadable[0]?.name ?? '';
@@ -382,6 +409,9 @@ async function saveState() {
       allowInsecure: state.allowInsecure,
       ipv6: state.ipv6 === true,
       directHosts: Array.isArray(state.directHosts) ? state.directHosts : [],
+      // 与「上次退出时的连接状态」同步写入（见 rememberAutoConnect），
+      // 所以这里落盘的就是下次启动要恢复的意图。
+      autoConnect: state.autoConnect === true,
     },
     null,
     2,
@@ -527,6 +557,8 @@ function publicState() {
       nodeCount: activeNodes().length,
       allowInsecure: state.allowInsecure,
       ipv6: state.ipv6 === true,
+      // 自动连接开关的当前值，设置页据此渲染复选框。
+      autoConnect: state.autoConnect === true,
     },
     nodes: state.nodes.map((node) => ({ name: node.name, type: node.type, insecure: node.insecure === true, hidden: node.insecure === true && state.allowInsecure !== true })),
     selected: state.selected,
@@ -674,6 +706,12 @@ async function dispatch(action, message) {
         if (!usable.some((node) => node.name === state.selected)) state.selected = usable[0]?.name ?? '';
         await saveState();
       }
+    });
+    return { state: publicState() };
+  }
+  if (action === 'setAutoConnect') {
+    await enqueue(async () => {
+      await rememberAutoConnect(message.autoConnect === true);
     });
     return { state: publicState() };
   }
@@ -903,11 +941,69 @@ async function clearSubscription() {
     // Removing a subscription clears what came with it, but the direct list is
     // the user's own setting and is not part of the subscription — it survives.
     directHosts: Array.isArray(state.directHosts) ? state.directHosts : [],
+    // 自动连接也是用户自己的设置：删订阅不等于关掉它。
+    autoConnect: state.autoConnect === true,
   };
   runtime.lastError = null;
   await removeConfig();
   await saveState();
   return publicState();
+}
+
+/**
+ * 记下「下次打开 DSH 时是否要自动连接」。
+ *
+ * 只由设置页的开关调用。连接成功、断开、连接失败都不碰它 —— 这是用户
+ * 自己的偏好，不是「上次连接状态的快照」。替用户自动改写会让他分不清
+ * 这个开关是谁打开的，也没法表达「这次手动连、下次别连」。
+ *
+ * @param {boolean} next
+ */
+async function rememberAutoConnect(next) {
+  const value = next === true;
+  if (state.autoConnect === value) return;
+  state.autoConnect = value;
+  try {
+    await saveState();
+  } catch (error) {
+    // 写盘失败不回滚内存值：本轮行为以内存为准，下次启动恢复旧值
+    // 总好过整个断开/连接流程因为一个 state.json 而失败。
+    const logger = hostContext?.logger;
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn('tunnel: 保存自动连接设置失败：' + errorMessage(error));
+    }
+  }
+}
+
+/**
+ * 启动时按用户设置自动连接。
+ *
+ * 只有「开关打开」且「现在还有可用节点」才动手；其余情况一律什么都不做
+ * —— 没订阅的人不该在打开 DSH 时看到一条连接错误。
+ *
+ * 失败不重试、也不改 autoConnect：网络可能只是还没就绪，用户下次打开
+ * DSH 时应该再试一次，而不是被这次失败永久关掉。
+ */
+function scheduleAutoConnect() {
+  if (runtime.disposed) return;
+  if (state.autoConnect !== true) return;
+  if (runtime.connected) return;
+  // 没有可连接的节点就别开——启动时弹一条"请先填写订阅"毫无意义。
+  if (activeNodes().length === 0) return;
+  // 延后一拍再连：apply() 期间 webServer / subprocess 刚注册好，立刻
+  // 拉内核容易撞上宿主还在初始化的窗口。unref 保证它不会拖住宿主退出。
+  const timer = setTimeout(() => {
+    if (runtime.disposed || runtime.connected || state.autoConnect !== true) return;
+    // 走 enqueue：自动连接与用户点击共用同一条串行队列，不会两个内核
+    // 同时被拉起来。
+    enqueue(connectInternal).catch((error) => {
+      // 启动期没有界面可弹窗，只落日志；状态页仍会显示 lastError。
+      const logger = hostContext?.logger;
+      const message = errorMessage(error);
+      if (logger && typeof logger.warn === 'function') logger.warn('tunnel: 自动连接失败：' + message);
+    });
+  }, AUTO_CONNECT_DELAY_MS);
+  timer.unref?.();
 }
 
 async function connectInternal() {
@@ -1103,6 +1199,9 @@ async function connectInternal() {
     runtime.connected = true;
     runtime.exitIp = null;
     setPhase('connected');
+    // 这里刻意不碰 autoConnect：自动连接是用户自己的设置，连接成功不代表
+    // 他想要「下次自动连」。替用户勾选过一次之后，他就再也分不清这个开关
+    // 到底是谁打开的，也没法通过「不勾选」来表达「这次连了但下次别连」。
     return publicState();
   } catch (error) {
     const message = errorMessage(error);
@@ -1221,6 +1320,8 @@ async function disconnectInternal() {
   runtime.lastError = null;
   runtime.exitIp = null;
   setPhase('idle');
+  // 同样不碰 autoConnect。断开是「这一次断开」，不等于「以后都别连」：
+  // 勾着自动连接的人临时断一下，下次启动仍然应该按他的设置连上。
   return publicState();
 }
 
