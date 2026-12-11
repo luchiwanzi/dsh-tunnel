@@ -1,8 +1,8 @@
-// 自动连接的行为测试：每个用例在独立子进程里把插件真正跑起来，
+// 自动连接的行为测试：每个用例在独立 worker 线程里把插件真正跑起来，
 // 通过 HTTP API 驱动，断言可观察的状态与磁盘内容。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { boot, demoNode } from './helpers/tunnel-harness.js';
 
 test('旧版 state.json 没有 autoConnect 字段时按关闭处理', async () => {
@@ -469,4 +469,81 @@ test('一次写盘失败不能让它后面的每一次都失败', async () => {
     await rm(t.stateFile, { recursive: true, force: true }).catch(() => {});
     t.kill();
   }
+});
+
+// ---- state.json 读不出来时的写盘保护 ----
+//
+// ready 会把 loadState 的失败也吃掉（catch 里只记 lastError），失败同样「结束」。
+// 这时 state 是 apply() 重置后的空对象：任何一次写盘都会把磁盘上还能救回来的
+// nodes / subscriptionUrl / selected 一起抹掉，接口却回 ok:true。
+// 判断依据不是「ready 结束了」，而是 stateLoaded —— 只有真的读过磁盘才允许写。
+
+const BROKEN_STATE = '{ this is not json';
+
+async function bootWithBrokenState() {
+  const t = await boot({ nodes: [demoNode], autoConnect: false });
+  await writeFile(t.stateFile, BROKEN_STATE);
+  await t.reapply();
+  await t.wait(400);
+  return t;
+}
+
+test('state.json 读不出来时，自动连接开关必须拒绝写盘，磁盘原样保留', async () => {
+  const t = await bootWithBrokenState();
+  try {
+    const failure = await t.state();
+    assert.equal(failure.phase, 'error', '前提：读取失败必须被标记出来');
+
+    const res = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(res.ok, false, '读不出磁盘时必须报错，不能回 ok:true');
+    assert.match(res.error?.message ?? '', /本地状态读取失败/, '错误要说清是读取失败');
+    // 真正的破坏是「用空状态覆盖」：文件内容必须一个字节都没动。
+    assert.equal(await readFile(t.stateFile, 'utf8'), BROKEN_STATE, '磁盘上的原文件必须原样保留');
+  } finally { t.kill(); }
+});
+
+test('state.json 读不出来时，删除订阅仍能恢复（不能被锁死）', async () => {
+  const t = await bootWithBrokenState();
+  try {
+    const res = await t.call({ action: 'clear' });
+    assert.equal(res.ok, true, '删除订阅是用户明确的重置意图，必须放行');
+    const disk = await t.disk();
+    assert.deepEqual(disk.nodes, [], '清空后的磁盘必须是合法 state.json');
+    assert.equal(res.state.phase, 'idle', '自救成功后不该继续显示读取失败');
+
+    // 自救必须真的救活：如果只是「这一次放行」而 stateLoaded 仍是 false，
+    // 用户清理完磁盘再点开关还是被拒绝，等于没救。
+    const toggle = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(toggle.ok, true, '恢复之后设置必须能正常保存');
+    assert.equal((await t.disk()).autoConnect, true, '恢复之后的写盘必须真的落盘');
+  } finally { t.kill(); }
+});
+
+test('state.json 读不出来时，重新导入仍能恢复（不能被锁死）', async () => {
+  const t = await bootWithBrokenState();
+  try {
+    const res = await t.call({
+      action: 'import',
+      content: [
+        'proxies:',
+        '  - name: imported',
+        '    type: ss',
+        '    server: 1.2.3.4',
+        '    port: 8388',
+        '    cipher: aes-128-gcm',
+        '    password: x',
+        '',
+      ].join('\n'),
+    });
+    assert.equal(res.ok, true, '导入带来的是一份完整的订阅，必须放行');
+    const disk = await t.disk();
+    assert.equal(disk.nodes.length, 1, '导入后的节点必须真的落盘');
+    assert.equal(disk.selected, 'imported');
+    assert.equal(res.state.phase, 'idle', '自救成功后不该继续显示读取失败');
+
+    // 同上：导入之后必须能继续改设置，而不是继续被锁住。
+    const toggle = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(toggle.ok, true, '恢复之后设置必须能正常保存');
+    assert.equal((await t.disk()).autoConnect, true, '恢复之后的写盘必须真的落盘');
+  } finally { t.kill(); }
 });

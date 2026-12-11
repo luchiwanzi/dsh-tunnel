@@ -93,6 +93,7 @@ Disconnect first. If you want to keep your subscription configuration, back up t
 - **Subscription import**: Clash / mihomo YAML subscriptions, Base64-encoded or plaintext node-link lists, and v2rayN single-node links (`vless://`, `vmess://`, `ss://`, `trojan://`, …).
 - **Node switching**: Pick a node and connect or disconnect from the settings page.
 - **Exit check**: Verify the current public egress IP.
+- **Post-connect exit self-check**: After a successful connect, one exit-IP request is made in the background through the proxy (same path as **Test exit**). On failure the status line and badge drop from "Connected" to "Exit failing" with an actionable reason (node unreachable / IPv6 off / check service blocked), **without turning the established connection into a failure**; the result lives in memory only and is never written to `state.json`. This closes the "shows connected, nothing actually loads" hole, especially with auto-connect when the user is not on the settings page.
 - **DSH-scoped proxying**: After connecting, applies a DSH process-level HTTP proxy policy used by model requests, `web_search` / `web_fetch`, MCP, and subprocesses spawned later.
 - **Local-only listener**: The HTTP/SOCKS mixed proxy binds only to `127.0.0.1` on a random port; the management API reuses the existing DSH web service.
 - **IPv6-only node support**: Before connecting, each proxy server's hostname is resolved; nodes that resolve to an IPv6 address only are pinned into `hosts` so IPv6-only nodes (AAAA record only) can still connect. Nodes with an IPv4 answer, or that fail to resolve, keep their normal resolution path — connection is never blocked.
@@ -106,8 +107,8 @@ Disconnect first. If you want to keep your subscription configuration, back up t
 
 1. Open **Settings → Outbound Network** at the bottom of the sidebar.
 2. Paste a subscription URL and click **Save & parse**.
-3. Pick a node and click **Connect**.
-4. Click **Test exit** to check the public IP.
+3. Pick a node and click **Connect**. A background exit self-check runs right after connecting; anomalies show up in the same status area.
+4. Click **Test exit** to check the public IP (use it to re-check when the self-check fails).
 5. Click **Disconnect** when you no longer need the proxy — this restores direct access and removes the proxy environment settings for later subprocesses.
 6. To have DSH connect on every start, tick **Auto-connect** below **Test exit** (off by default; only you change it).
 

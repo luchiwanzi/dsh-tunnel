@@ -106,6 +106,22 @@ const runtime = {
   group: null,
   coreVersion: null,
   exitIp: null,
+  /**
+   * 连接后自动出口检测的结果。**不落盘**：它是对「此刻网络」的观察，不是
+   * 用户设置；写进 state.json 会让下次启动把上一轮的结论当成事实展示。
+   *
+   * status: 'unknown' | 'checking' | 'ok' | 'failed'
+   * message: 面向用户的失败原因（只有 failed 时非 null）
+   */
+  egress: { status: 'unknown', message: null, latencyMs: null },
+  /**
+   * 出口检测的代号，每次发起检测（自动或手动）递增。
+   *
+   * 同一连接上可能同时存在后台探测与用户手点的「测试出口」：谁最后发起谁
+   * 说了算，先发起的迟到结果不能覆盖后发起的新结论。连接层面的失效另外由
+   * `generation` 兜住（断开/崩溃/重连都会递增）。
+   */
+  egressEpoch: 0,
   lastError: null,
   coreHandle: null,
   coreAbort: null,
@@ -168,6 +184,20 @@ let saveChain = Promise.resolve();
  * 直接作废，而不是拿它去覆盖新状态。
  */
 let stateEpoch = 0;
+/**
+ * loadState 是否**成功**读过磁盘。
+ *
+ * 写盘守卫只看 `await ready` 不够：`ready` 把 loadState 的失败也吃掉了（catch
+ * 里只记 lastError、把 phase 置 error），失败同样「结束」，`await ready` 照样
+ * 立刻返回。而这时 state 是 apply() 重置后的空对象 —— 读失败之后再落一次盘，
+ * 磁盘上还能救回来的 nodes / subscriptionUrl / selected 会被一起抹掉，接口却
+ * 回 ok:true。所以除了「读成功」，只有「这次写的是完整状态」（导入订阅、删除
+ * 订阅）才允许落盘。
+ */
+let stateLoaded = false;
+/** 拒绝写盘时的提示：要让用户知道不是点坏了，而是磁盘根本没读出来。 */
+const STATE_NOT_LOADED_MESSAGE =
+  '本地状态读取失败，为避免用空状态覆盖磁盘上的订阅与节点，本次修改未保存；请重新导入订阅，或先修复 state.json';
 /** 启动自动连接的定时器句柄：apply/shutdown 要能取消它，避免旧实例的定时器打进新实例。 */
 let autoConnectTimer = null;
 /**
@@ -217,6 +247,8 @@ export function apply(ctx, config = {}) {
   runtime.group = null;
   runtime.coreVersion = null;
   runtime.exitIp = null;
+  runtime.egressEpoch = 0;
+  runtime.egress = { status: 'unknown', message: null, latencyMs: null };
   runtime.lastError = null;
   runtime.coreHandle = null;
   runtime.coreAbort = null;
@@ -259,6 +291,8 @@ export function apply(ctx, config = {}) {
   // 旧实例排在 saveChain 上的写盘任务从这里开始作废：重载后的 state 还是空的，
   // 让它们照常执行就是用空状态覆盖磁盘（见 stateEpoch）。
   stateEpoch += 1;
+  // 新实例还没读过磁盘，写盘守卫要等 loadState 成功之后才放行（见 stateLoaded）。
+  stateLoaded = false;
   shutdownPromise = undefined;
   taskQueue = Promise.resolve();
   httpProxyPromise = undefined;
@@ -426,7 +460,11 @@ async function loadState() {
   try {
     raw = await readFile(STATE_PATH, 'utf8');
   } catch (error) {
-    if (error?.code === 'ENOENT') return;
+    // 没有 state.json 是新装用户：磁盘上没有可丢的数据，允许后续写盘。
+    if (error?.code === 'ENOENT') {
+      stateLoaded = true;
+      return;
+    }
     throw error;
   }
   let parsed;
@@ -435,7 +473,11 @@ async function loadState() {
   } catch {
     throw new Error('state.json 不是有效的 JSON');
   }
-  if (parsed === null || typeof parsed !== 'object') return;
+  if (parsed === null || typeof parsed !== 'object') {
+    // 合法 JSON 但不是对象：没有任何可用字段，等同于全新安装。
+    stateLoaded = true;
+    return;
+  }
 
   state.subscriptionUrl = typeof parsed.subscriptionUrl === 'string' ? parsed.subscriptionUrl : '';
   state.updatedAt = typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null;
@@ -456,6 +498,8 @@ async function loadState() {
   // 用 activeNodes()：被安全策略隐藏的节点不能当默认选中项。
   const loadable = activeNodes();
   if (!loadable.some((node) => node.name === state.selected)) state.selected = loadable[0]?.name ?? '';
+  // 到这里 state 才是「磁盘内容的忠实投影」，后续写盘不会丢用户数据。
+  stateLoaded = true;
 }
 
 /**
@@ -515,14 +559,28 @@ function serializeState(overrides) {
  * 几个 I/O 才填回来；这个窗口里取快照会把空状态写进磁盘。再比对一次
  * `stateEpoch`：热重载之前排进来的任务属于上一个实例，不许用它的名义写盘。
  *
- * 返回的 promise 对该次调用自身的结果负责：谁 await 谁拿到自己的错误。
+ * 但 `ready` 只保证「loadState 结束了」，不保证「它成功了」—— 失败也会结束。
+ * 所以真正决定能否写盘的是 `stateLoaded`：读失败之后 state 仍是空的，这时写
+ * 一次盘就会把磁盘上的订阅与节点清空（这一条与平台无关，实测会丢数据）。
+ *
+ * 两道额外守卫（stateEpoch / stateLoaded）都是纵深防御，不是被单点测试守住的
+ * 不变量：`await ready` 与 stateEpoch 在当前用例集里都没有直接覆盖。
+ *
+ * @param {{replace?: boolean}} [options] replace：本次写的是完整状态（导入订阅、
+ *   删除订阅），不是「在已加载状态上改一个字段」，因此不要求先成功读过磁盘。
+ * @returns {Promise<void>}
  */
-function saveState() {
+function saveState(options = {}) {
+  const replace = options.replace === true;
   const epoch = stateEpoch;
   const run = saveChain.then(async () => {
     await ready;
     if (epoch !== stateEpoch) throw new Error('插件已重新加载，本次状态写入已作废');
-    return writeStateFile(serializeState());
+    if (!stateLoaded && !replace) throw new Error(STATE_NOT_LOADED_MESSAGE);
+    await writeStateFile(serializeState());
+    // replace 写成功之后磁盘与内存一致了：后续的增量写盘要能放行，否则用户
+    // 靠「删除订阅 / 重新导入」自救完，下一次点开关还是被拒绝，等于没救活。
+    if (replace) stateLoaded = true;
   });
   // 链条自身只承载顺序，不承载错误：一次写失败不能让它后面的每一次都失败。
   saveChain = run.catch(() => {});
@@ -654,6 +712,10 @@ function publicState() {
     port: runtime.port,
     coreVersion: runtime.coreVersion,
     exitIp: runtime.exitIp,
+    // 连接建立 ≠ 流量出得去。内核起来、代理组就绪只说明配置被接受；出口
+    // 是否真的通由连接后的后台探测回答（见 startEgressProbe）。这里如实
+    // 暴露探测状态，界面据此把「已连接」降级显示，而不是让用户对着绿灯打不开网页。
+    egress: egressSnapshot(),
     lastError: runtime.lastError,
     group: runtime.group,
     coreAvailable: existsSync(resolveCorePath(configuredCorePath)),
@@ -697,6 +759,11 @@ function statusMessage() {
   const inventory = preview === '' ? '' : `；节点：${preview}${more}`;
   if (runtime.connected) {
     const exit = runtime.exitIp ? `，出口 IP ${runtime.exitIp}` : '';
+    // 出口检测失败时把结论带进状态行：智能体工具与状态页读的是同一份文本，
+    // 只说「已连接」会让一次「绿灯但打不开网页」的连接一直挂着。
+    if (runtime.egress.status === 'failed' && runtime.egress.message !== null) {
+      return `已连接${location}（本地端口 ${runtime.port}），但${runtime.egress.message}${inventory}`;
+    }
     return `已连接${location}（本地端口 ${runtime.port}${exit}）${inventory}`;
   }
   if (runtime.phase === 'error' && runtime.lastError) return `未连接：${runtime.lastError}${inventory}`;
@@ -1046,7 +1113,11 @@ async function applySubscription(result, options) {
   const visible = activeNodes();
   if (!visible.some((node) => node.name === state.selected)) state.selected = visible[0]?.name ?? '';
   runtime.lastError = null;
-  await saveState();
+  // 完整的新订阅数据：写的就是刚刚解析出来的全部内容，不依赖读没读出来磁盘。
+  // 这也是「state.json 损坏」之后用户能自救的路径之一，必须放行。
+  await saveState({ replace: true });
+  // 自救之后别再停在「读取失败」上：数据已经是可用的了。
+  if (runtime.phase === 'error') setPhase('idle');
   return publicState();
 }
 
@@ -1073,7 +1144,11 @@ async function clearSubscription() {
   };
   runtime.lastError = null;
   await removeConfig();
-  await saveState();
+  // 用户明确要「清空」，落盘的就是清空后的完整状态：放行。
+  // 读不出来磁盘时它同样可用 —— 否则用户被损坏的 state.json 锁死，连删订阅都做不到。
+  await saveState({ replace: true });
+  // 清空也是一次自救：磁盘已经能写、状态已经可用，不该继续显示「读取失败」。
+  if (runtime.phase === 'error') setPhase('idle');
   return publicState();
 }
 
@@ -1128,6 +1203,9 @@ async function rememberAutoConnect(next) {
     // 与 saveState 同理：loadState 完成前 state 是空的，取快照会写坏磁盘。
     await ready;
     if (epoch !== stateEpoch) throw new Error('插件已重新加载，本次写入已作废');
+    // 读失败时 state 也是空的：这时把「开关」写进磁盘会顺手清掉订阅与节点。
+    // 一个偏好不值得拿用户的节点列表去换，宁可让这次点击失败。
+    if (!stateLoaded) throw new Error(STATE_NOT_LOADED_MESSAGE);
     await writeStateFile(serializeState({ autoConnect: value }));
     // 写盘期间可能发生了热重载：这时把值提交进 state 就是往新实例的状态里塞
     // 旧实例的结果，新实例随后 loadState 读到的磁盘内容反而是对的。
@@ -1171,11 +1249,17 @@ function scheduleAutoConnect() {
   // 递增后的新值，比对永远成立，自动连接照样发起 —— 界面明明回到 idle，几秒
   // 后又自己连上了。
   const epoch = runtime.userDisconnectEpoch;
+  // 实例代号同样在安排这一刻读走：apply() 只能取消它**当时**持有的那个定时器
+  // 句柄。旧实例的 ready.then(scheduleAutoConnect) 若在新 apply() 之后才跑，
+  // 会设一个没人清的定时器，到点后对着新实例再发起一次自动连接。
+  const instanceEpoch = stateEpoch;
   // 延后一拍再连：apply() 期间 webServer / subprocess 刚注册好，立刻
   // 拉内核容易撞上宿主还在初始化的窗口。unref 保证它不会拖住宿主退出。
   autoConnectTimer = setTimeout(() => {
     autoConnectTimer = null;
     if (runtime.disposed || runtime.connected || state.autoConnect !== true) return;
+    // 这个定时器属于上一个实例：已经重载过了，别再发起连接。
+    if (instanceEpoch !== stateEpoch) return;
     // 这 1.2 秒里用户点过断开，就别再连了。
     if (epoch !== runtime.userDisconnectEpoch) return;
     // 走 enqueue：自动连接与用户点击共用同一条串行队列，不会两个内核
@@ -1389,6 +1473,11 @@ async function connectInternal(epoch) {
     runtime.connected = true;
     runtime.exitIp = null;
     setPhase('connected');
+    // 到这里只能证明「内核接受配置并起了代理组」，不能证明「节点真的能把
+    // 流量带出去」。实测过 IPv6 字面量节点 + ipv6:false：内核正常启动、代理组
+    // 正常就绪，所有代理请求却 502。后台补一次出口探测，失败只降级提示，
+    // 不把已经建立的连接翻成失败（见 startEgressProbe 的三条边界）。
+    startEgressProbe(generation);
     // 这里刻意不碰 autoConnect：自动连接是用户自己的设置，连接成功不代表
     // 他想要「下次自动连」。替用户勾选过一次之后，他就再也分不清这个开关
     // 到底是谁打开的，也没法通过「不勾选」来表达「这次连了但下次别连」。
@@ -1551,6 +1640,7 @@ async function teardownRuntime() {
   runtime.coreAbort = null;
   runtime.exitState = null;
   runtime.connected = false;
+  resetEgress();
   runtime.port = null;
   runtime.apiPort = null;
   runtime.secret = null;
@@ -1583,6 +1673,7 @@ async function failFromCoreExit(generation, detail) {
     }
   }
   runtime.connected = false;
+  resetEgress();
   runtime.port = null;
   runtime.apiPort = null;
   runtime.secret = null;
@@ -1608,6 +1699,12 @@ async function selectNode(name) {
   }
   state.selected = name;
   await saveState();
+  if (runtime.connected) {
+    // 换了节点，「出口通不通、出口 IP 是多少」的结论就作废了：重新探测一次，
+    // 否则会把上一个节点的成功结论（甚至出口 IP）挂在新节点上。
+    runtime.exitIp = null;
+    startEgressProbe(runtime.generation);
+  }
   return publicState();
 }
 
@@ -1655,8 +1752,100 @@ async function delayFor(name) {
   return info !== null && typeof info === 'object' && Number.isFinite(info.delay) ? info.delay : null;
 }
 
-async function testEgress() {
-  if (!runtime.connected) throw new Error('请先连接后再测试出口');
+/** 清空出口检测结果：断开 / 内核崩溃 / 重载后，上一轮的观察不再成立。 */
+function resetEgress() {
+  runtime.egressEpoch += 1;
+  runtime.egress = { status: 'unknown', message: null, latencyMs: null };
+}
+
+function egressSnapshot() {
+  return {
+    status: runtime.egress.status,
+    message: runtime.egress.message,
+    latencyMs: runtime.egress.latencyMs,
+  };
+}
+
+/**
+ * 连接建立后，在后台确认「流量真的出得去」。
+ *
+ * 为什么必须做：内核起来、代理组就绪只说明配置被接受了，不说明节点可达。
+ * 实测（IPv6 字面量节点 + `ipv6:false`）内核正常启动、代理组正常创建，但所有
+ * 代理请求 502 —— 插件此时判定「已连接」，开了自动连接的用户更不会去点
+ * 「测试出口」，界面就能一直停在绿色的已连接上。
+ *
+ * 三条边界：
+ * - **不阻塞连接**：探测最坏要走完三个出口服务（每个 10s），不能挂在 connect 返回上。
+ * - **不改 phase / connected**：内核确实起来了。把一次可能误报的出口检测翻成
+ *   「连接失败」，会误伤「节点正常、只是检测服务被拦」的用户。只记录 egress，
+ *   由界面降级提示，连接保持可用。
+ * - **按代号作废**：探测期间用户断开、重连或手动测速，旧结果不能写进新状态
+ *   （`generation` + `egressEpoch` 双保险）。
+ */
+function startEgressProbe(generation) {
+  const epoch = ++runtime.egressEpoch;
+  runtime.egress = { status: 'checking', message: null, latencyMs: null };
+  void (async () => {
+    const result = await runEgressCheck();
+    if (!egressProbeCurrent(generation, epoch)) return;
+    if (result.ok) {
+      runtime.exitIp = result.ip;
+      runtime.egress = { status: 'ok', message: null, latencyMs: result.latencyMs };
+      return;
+    }
+    const message = await describeEgressFailure(result.error);
+    if (!egressProbeCurrent(generation, epoch)) return;
+    runtime.egress = { status: 'failed', message, latencyMs: null };
+    const logger = hostContext?.logger;
+    if (logger && typeof logger.warn === 'function') logger.warn('tunnel: ' + message);
+  })().catch(() => {
+    // 出口检测是附加信息：任何内部异常都不该把连接流程带崩。
+  });
+}
+
+function egressProbeCurrent(generation, epoch) {
+  return generation === runtime.generation
+    && epoch === runtime.egressEpoch
+    && runtime.connected === true
+    && runtime.disposed !== true;
+}
+
+/**
+ * 出口检测失败时，尽量分清「节点不可达」与「检测服务被拦」。
+ *
+ * 内核自己的延迟测试是节点级的：它失败说明节点本身连不通（例如 IPv6 字面量
+ * 节点没开 IPv6）。它成功而出口请求失败，则更可能是那三个检测服务都被网络
+ * 拦了——这时提示「网页若能打开可忽略」，避免把正常连接说成坏的。
+ */
+async function describeEgressFailure(reason) {
+  const parts = [`出口检测失败：${reason}`];
+  const nodeName = state.selected;
+  let nodeDelay = null;
+  if (nodeName !== '' && runtime.apiPort !== null && runtime.secret !== null) {
+    try {
+      nodeDelay = await delayFor(nodeName);
+    } catch {
+      nodeDelay = null;
+    }
+  }
+  const ipv6Literal = activeNodes().filter((node) => isIpv6LiteralServer(node.server));
+  if (nodeName !== '' && nodeDelay === null) {
+    parts.push(`所选节点「${nodeName}」也未通过内核延迟测试，可能不可用或网络不通`);
+    if (state.ipv6 !== true && ipv6Literal.length > 0) {
+      parts.push(`当前有 ${ipv6Literal.length} 个 IPv6 字面量节点，需要开启 IPv6 才可能连上（设置页可开启）`);
+    }
+  } else {
+    parts.push('若网页仍能打开，可能是出口检测服务被网络拦截，可点「测试出口」复核');
+  }
+  return parts.join('；');
+}
+
+/**
+ * 走代理取一次出口 IP。返回结果而不是抛错，供「测试出口」与后台探测共用。
+ *
+ * @returns {Promise<{ok:true, ip:string, latencyMs:number} | {ok:false, error:string}>}
+ */
+async function runEgressCheck() {
   const started = Date.now();
   let lastError = '';
   for (const url of EGRESS_URLS) {
@@ -1683,13 +1872,29 @@ async function testEgress() {
         lastError = 'empty response';
         continue;
       }
-      runtime.exitIp = ip;
-      return { ip, latencyMs: Date.now() - started, state: publicState() };
+      return { ok: true, ip, latencyMs: Date.now() - started };
     } catch (error) {
       lastError = errorMessage(error);
     }
   }
-  throw new Error(`出口测试失败：${lastError || '没有可用的出口检测服务'}`);
+  return { ok: false, error: lastError || '没有可用的出口检测服务' };
+}
+
+async function testEgress() {
+  if (!runtime.connected) throw new Error('请先连接后再测试出口');
+  // 手动测速与后台探测只保留最后发起的那一次结论。
+  const epoch = ++runtime.egressEpoch;
+  const result = await runEgressCheck();
+  const current = runtime.connected === true && epoch === runtime.egressEpoch;
+  if (!result.ok) {
+    if (current) runtime.egress = { status: 'failed', message: `出口检测失败：${result.error}`, latencyMs: null };
+    throw new Error(`出口测试失败：${result.error}`);
+  }
+  if (current) {
+    runtime.exitIp = result.ip;
+    runtime.egress = { status: 'ok', message: null, latencyMs: result.latencyMs };
+  }
+  return { ip: result.ip, latencyMs: result.latencyMs, state: publicState() };
 }
 
 /**

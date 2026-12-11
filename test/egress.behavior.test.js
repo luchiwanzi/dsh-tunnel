@@ -1,0 +1,240 @@
+// 连接成功后的出口探测（P2 假连接修复）行为测试。
+//
+// 背景：内核启动成功 + 代理组就绪 ≠ 流量真的出得去。实测 IPv6 字面量节点 +
+// `ipv6:false`：内核正常、代理组正常、所有代理请求 502，而界面显示「已连接」。
+// 自动连接场景下用户根本不在设置页，「绿灯但打不开网页」可以挂一整天。
+//
+// 这些用例需要一个能走到「已连接」分支的假内核（真内核的管道 stdio 在受限
+// 沙箱里 EPERM），见 helpers/worker-entry.js 的 fakeCore；出口网络也由测试桩
+// 控制，因此不依赖真实外网，结果稳定。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { boot, demoNode } from './helpers/tunnel-harness.js';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitForState(t, predicate, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await t.state();
+    if (predicate(last)) return last;
+    await sleep(50);
+  }
+  return last;
+}
+
+const v6Node = {
+  name: 'v6-node',
+  type: 'ss',
+  server: '2001:db8::1',
+  port: 8388,
+  cipher: 'aes-128-gcm',
+  password: 'x',
+};
+const secondNode = {
+  name: 'second',
+  type: 'ss',
+  server: '127.0.0.2',
+  port: 8388,
+  cipher: 'aes-128-gcm',
+  password: 'x',
+};
+// A1：第四轮真实节点测试证明这条警告是准确的，用用例把文案锁住，
+// 否则将来改文案/改判定会无声失效。
+const IPV6_WARNING = '有 1 个 IPv6 字面量节点，但未启用 IPv6，这些节点可能连不上（设置页可开启）';
+
+test('连接成功后自动检测出口：结果为 ok，记录出口 IP，且一次连接只探测一次', async () => {
+  const t = await boot({ fakeCore: true, egress: 'ok' });
+  try {
+    const res = await t.call({ action: 'connect' });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.state.phase, 'connected');
+    const s = await waitForState(t, (x) => x.egress?.status === 'ok');
+    assert.equal(s.egress.status, 'ok');
+    assert.equal(s.egress.message, null);
+    assert.equal(s.exitIp, '198.51.100.9');
+    assert.equal(await t.egressCalls(), 1, '每次连接只探测一次，不能变成轮询');
+  } finally {
+    t.kill();
+  }
+});
+
+test('已连接但出口不通：连接保持 connected，状态降级为 failed 并带出可操作提示', async () => {
+  const t = await boot({ fakeCore: true, egress: 'fail', nodeDelay: false });
+  try {
+    const res = await t.call({ action: 'connect' });
+    assert.equal(res.ok, true, '内核与代理组就绪，连接本身必须成功');
+    assert.equal(res.state.connected, true);
+    const s = await waitForState(t, (x) => x.egress?.status === 'failed');
+    assert.equal(s.phase, 'connected', '不能把已经建立的连接翻成失败');
+    assert.equal(s.connected, true);
+    assert.equal(s.lastError, null, 'lastError 只属于 error 阶段，不能被出口失败污染');
+    assert.match(s.egress.message, /出口检测失败/);
+    assert.match(s.egress.message, /未通过内核延迟测试/, '节点级延迟测试失败时要说清是节点不可达');
+    const tool = await t.tool({ action: 'status' });
+    assert.equal(tool.ok, true);
+    assert.match(tool.message, /出口检测失败/, '智能体读到的状态行也要带出出口失败');
+    assert.match(tool.message, /已连接/);
+  } finally {
+    t.kill();
+  }
+});
+
+test('IPv6 字面量节点 + 未启用 IPv6：既有警告保留，出口失败提示点名 IPv6', async () => {
+  const t = await boot({ fakeCore: true, nodes: [v6Node], egress: 'fail', nodeDelay: false });
+  try {
+    const res = await t.call({ action: 'connect' });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    const s = await waitForState(t, (x) => x.egress?.status === 'failed');
+    assert.ok(s.subscription.warnings.includes(IPV6_WARNING), 'A1：这条警告的文案必须被用例锁定');
+    assert.match(s.egress.message, /IPv6/, '出口失败提示要把「IPv6 未启用」当成可执行原因');
+    assert.equal(s.exitIp, null);
+  } finally {
+    t.kill();
+  }
+});
+
+test('出口探测不阻塞连接返回：探测悬挂时 connect 仍然快速成功', async () => {
+  const t = await boot({ fakeCore: true, egress: 'hang' });
+  try {
+    const started = Date.now();
+    const res = await t.call({ action: 'connect' });
+    const elapsed = Date.now() - started;
+    assert.equal(res.ok, true);
+    // 探针若挂在 connect 上要 30s+；这里给 5s 余量覆盖 CI 冷启动的抖动。
+    assert.ok(elapsed < 5000, `连接返回不应等待出口探测（实际 ${elapsed}ms）`);
+    assert.equal(res.state.egress.status, 'checking', '探测进行中要能通过状态观察到');
+    await t.call({ action: 'disconnect' });
+    const s = await t.state();
+    assert.equal(s.connected, false);
+    assert.equal(s.egress.status, 'unknown', '断开后不能残留上一轮的探测状态');
+  } finally {
+    t.kill();
+  }
+});
+
+test('探测期间断开：迟到的成功结果不能把已断开的连接标成出口正常', async () => {
+  const t = await boot({ fakeCore: true, egress: 'slow-ok', egressDelayMs: 1200 });
+  try {
+    const res = await t.call({ action: 'connect' });
+    assert.equal(res.ok, true);
+    assert.equal(res.state.egress.status, 'checking');
+    await t.call({ action: 'disconnect' });
+    await t.wait(1600);
+    const s = await t.state();
+    assert.equal(s.connected, false);
+    assert.equal(s.egress.status, 'unknown', '迟到结果必须被 generation/epoch 作废');
+    assert.equal(s.exitIp, null);
+  } finally {
+    t.kill();
+  }
+});
+
+test('断开后重新连接会重新探测：上一轮的失败不能延续到新连接', async () => {
+  const t = await boot({ fakeCore: true, egress: 'fail', nodeDelay: false });
+  try {
+    await t.call({ action: 'connect' });
+    await waitForState(t, (x) => x.egress?.status === 'failed');
+    const failedCalls = await t.egressCalls();
+    assert.ok(failedCalls >= 1, '失败的探测也真的请求过出口服务');
+    await t.call({ action: 'disconnect' });
+    assert.equal((await t.state()).egress.status, 'unknown');
+
+    await t.setEgressMode('ok');
+    const res = await t.call({ action: 'connect' });
+    assert.equal(res.ok, true);
+    const s = await waitForState(t, (x) => x.egress?.status === 'ok');
+    assert.equal(s.egress.status, 'ok');
+    assert.equal(s.egress.message, null);
+    assert.equal(s.exitIp, '198.51.100.9');
+    const calls = await t.egressCalls();
+    assert.ok(calls > failedCalls, `第二次连接必须重新探测（${failedCalls} → ${calls}）`);
+  } finally {
+    t.kill();
+  }
+});
+
+test('切换节点后重新探测：旧节点的出口 IP 与成功结论必须作废', async () => {
+  const t = await boot({ fakeCore: true, nodes: [demoNode, secondNode], egress: 'ok' });
+  try {
+    await t.call({ action: 'connect' });
+    await waitForState(t, (x) => x.egress?.status === 'ok');
+    assert.equal(await t.egressCalls(), 1);
+
+    await t.setEgressMode('fail');
+    const before = await t.egressCalls();
+    const res = await t.call({ action: 'select', name: 'second' });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    const s = await waitForState(t, (x) => x.egress?.status === 'failed');
+    assert.equal(s.selected, 'second');
+    assert.equal(s.exitIp, null, '换节点后旧出口 IP 必须清掉');
+    const after = await t.egressCalls();
+    assert.ok(after > before, `换节点必须重新探测（${before} → ${after}）`);
+  } finally {
+    t.kill();
+  }
+});
+
+test('手动「测试出口」与后台探测共用同一份 egress 状态', async () => {
+  const t = await boot({ fakeCore: true, egress: 'ok' });
+  try {
+    await t.call({ action: 'connect' });
+    await waitForState(t, (x) => x.egress?.status === 'ok');
+
+    await t.setEgressMode('fail');
+    const failed = await t.call({ action: 'test' });
+    assert.equal(failed.ok, false);
+    assert.match(failed.error.message, /出口测试失败/);
+    assert.equal((await t.state()).egress.status, 'failed');
+
+    await t.setEgressMode('ok');
+    const ok = await t.call({ action: 'test' });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.state.egress.status, 'ok');
+    assert.equal(ok.state.exitIp, '198.51.100.9');
+  } finally {
+    t.kill();
+  }
+});
+
+test('自动连接场景同样会标记出口失败（用户不在设置页也留得下证据）', async () => {
+  const t = await boot({ fakeCore: true, autoConnect: true, egress: 'fail', nodeDelay: false });
+  try {
+    const s = await waitForState(t, (x) => x.connected === true && x.egress?.status === 'failed', 15000);
+    assert.equal(s.connected, true, '自动连接必须真的连上');
+    assert.equal(s.phase, 'connected');
+    assert.equal(s.egress.status, 'failed');
+    assert.match(s.egress.message, /出口检测失败/);
+  } finally {
+    t.kill();
+  }
+});
+
+test('连接根本没建立时不发起出口探测', async () => {
+  const t = await boot({ fakeCore: false });
+  try {
+    const res = await t.call({ action: 'connect' });
+    assert.equal(res.ok, false);
+    const s = await t.state();
+    assert.equal(s.connected, false);
+    assert.equal(s.egress.status, 'unknown');
+    assert.equal(s.exitIp, null);
+    assert.equal(await t.egressCalls(), 0);
+  } finally {
+    t.kill();
+  }
+});
+
+test('出口检测结果只存在于运行时，不写进 state.json', async () => {
+  const t = await boot({ fakeCore: true, egress: 'fail', nodeDelay: false });
+  try {
+    await t.call({ action: 'connect' });
+    await waitForState(t, (x) => x.egress?.status === 'failed');
+    const disk = await t.disk();
+    assert.equal(disk.egress, undefined, '对「此刻网络」的观察不是用户设置，不能落盘');
+    assert.equal(disk.lastError, undefined, 'lastError 本来就不落盘');
+  } finally {
+    t.kill();
+  }
+});

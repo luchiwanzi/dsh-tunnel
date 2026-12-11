@@ -28,7 +28,18 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 export async function boot({
   nodes = [demoNode],
   autoConnect = false,
+  ipv6 = false,
   mutateState = null,
+  // 假内核模式：subprocess.spawn 被测试桩接住，起一个最小的 mihomo HTTP API。
+  // 这样才走得到 connectInternal 的「已连接」分支 —— 真内核的管道 stdio 在
+  // 受限沙箱里 EPERM，没有它，出口探测这段逻辑永远没有行为级覆盖。
+  fakeCore = false,
+  // 出口网络的行为：ok / fail / hang / slow-ok。只影响三个出口检测域名，
+  // 内核 API 与订阅请求照常走真实 fetch。
+  egress = 'ok',
+  // 假内核的节点延迟测试是否通过：false 模拟「节点本身不可达」。
+  nodeDelay = true,
+  egressDelayMs = 0,
 } = {}) {
   seq += 1;
   const dir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-w' + seq + '-'));
@@ -37,7 +48,7 @@ export async function boot({
   const seed = {
     version: 1, subscriptionUrl: '', nodes, selected: nodes[0]?.name ?? '', updatedAt: null,
     format: 'yaml', warnings: [], userinfo: null, hosts: {}, allowInsecure: false,
-    ipv6: false, directHosts: [], autoConnect,
+    ipv6, directHosts: [], autoConnect,
   };
   if (typeof mutateState === 'function') mutateState(seed);
   await writeFile(stateFile, JSON.stringify(seed, null, 2));
@@ -45,7 +56,14 @@ export async function boot({
   const worker = new Worker(entryPath, {
     // path.resolve 而不是 join：TUNNEL_ENTRY 既可以是被测入口的相对路径，
     // 也可以是另一个检出（对照实验）的绝对路径。
-    workerData: { dir, entry: path.resolve(root, process.env.TUNNEL_ENTRY || 'index.js') },
+    workerData: {
+      dir,
+      entry: path.resolve(root, process.env.TUNNEL_ENTRY || 'index.js'),
+      fakeCore,
+      egress,
+      nodeDelay,
+      egressDelayMs,
+    },
   });
 
   let nextId = 1;
@@ -92,9 +110,13 @@ export async function boot({
   /** 模拟宿主热重载：在同一个模块实例上再跑一遍 apply()。 */
   const reapply = (afterMs = 0) => send({ reapply: { afterMs } });
   const state = async () => (await call({ action: 'state' })).state;
+  /** 出口检测域名被请求了几次（用于断言每次连接只探测一次）。 */
+  const egressCalls = async () => (await send({ type: 'egressCalls' })).count;
+  /** 切换出口网络行为：ok / fail / hang / slow-ok。 */
+  const setEgressMode = (mode) => send({ type: 'egressMode', mode });
   const disk = async () => JSON.parse(await readFile(stateFile, 'utf8'));
   const wait = (ms) => send({ type: 'sleep', ms }, ms + 10000);
   const kill = () => { worker.terminate().catch(() => {}); };
 
-  return { call, callBatch, tool, reapply, state, disk, wait, kill, dir, stateFile };
+  return { call, callBatch, tool, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode };
 }
