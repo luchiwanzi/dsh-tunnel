@@ -211,6 +211,22 @@ test('自动连接场景同样会标记出口失败（用户不在设置页也�
   }
 });
 
+test('节点延迟正常但出口检测失败：提示说明可能是检测服务被拦，且不再让用户做同一个测试', async () => {
+  const t = await boot({ fakeCore: true, egress: 'fail', nodeDelay: true });
+  try {
+    const res = await t.call({ action: 'connect' });
+    assert.equal(res.ok, true);
+    const s = await waitForState(t, (x) => x.egress?.status === 'failed');
+    assert.equal(s.phase, 'connected', '误报不能把连接判成失败');
+    assert.equal(s.connected, true);
+    assert.match(s.egress.message, /检测服务/, '节点延迟正常时要指向检测服务/网络拦截');
+    assert.doesNotMatch(s.egress.message, /可点「测试出口」复核/, '不能建议用户做同一条必然失败的测试');
+    assert.match(s.egress.message, /忽略本提示/, '要让用户知道可以忽略这条提示');
+  } finally {
+    t.kill();
+  }
+});
+
 test('连接根本没建立时不发起出口探测', async () => {
   const t = await boot({ fakeCore: false });
   try {
