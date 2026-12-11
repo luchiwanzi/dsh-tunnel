@@ -78,3 +78,4 @@ parentPort.on('message', async (msg) => {
   }
 });
 parentPort.postMessage({ id: 0, ready: true });
+
