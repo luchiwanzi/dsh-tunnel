@@ -354,13 +354,15 @@ test('同一 tick 连点两下开关时，末次意图必须落盘', async () =>
   } finally { t.kill(); }
 });
 
-test('rename 遇到瞬时占用会重试，最终仍然落盘', async () => {
-  // 守护 renameIntoPlace 的重试分支：Windows 上杀软/索引器短暂占用临时文件
-  // 会让 rename 抛 EPERM/EBUSY。把重试删掉后这条用例必须变红。
+test('连续快速写盘 30 次，每一次都必须真的落盘', async () => {
+  // 守护写盘链的串行与原子性：30 次写盘不能有任意一次失败，也不能有一次
+  // 落盘的是上一次的内容（快照必须取在用自己的值那一刻）。
+  //
+  // 注意这**不是** rename 重试的用例：本机造不出「目标被瞬时占用」，这条
+  // 用例里 rename 一次都不会 EPERM。重试分支由 test/atomic-write.test.js
+  // 用注入的假 rename 真实覆盖。
   const t = await boot({ autoConnect: false });
   try {
-    // 用真实的「目标被占用」不好构造，这里改为验证重试逻辑本身没有把
-    // 一次瞬时失败放大成永久失败：连续快速写盘 30 次，全部必须成功。
     for (let i = 0; i < 30; i += 1) {
       const want = i % 2 === 0;
       const res = await t.call({ action: 'setAutoConnect', autoConnect: want });
@@ -368,6 +370,29 @@ test('rename 遇到瞬时占用会重试，最终仍然落盘', async () => {
       assert.equal((await t.disk()).autoConnect, want, '第 ' + i + ' 次必须真的落盘');
     }
   } finally { t.kill(); }
+});
+
+test('同一 tick 内两次写入同一个值时，两次回包都必须是落盘后的值', async () => {
+  // 守护 rememberAutoConnect 的早退分支：判据命中「链上已经有一条同值写入」
+  // 时不能直接 return —— 那一刻 state.autoConnect 还是提交前的旧值，dispatch
+  // 拿它构造回包，第二次回包就会与内存/磁盘相反：界面把复选框改回未勾选，
+  // 磁盘却已经勾选，下次启动自己连上。
+  for (const [from, to] of [[false, true], [true, false]]) {
+    const t = await boot({ autoConnect: from });
+    try {
+      const [first, second] = await t.callBatch([
+        { action: 'setAutoConnect', autoConnect: to },
+        { action: 'setAutoConnect', autoConnect: to },
+      ]);
+      assert.equal(first.state.subscription.autoConnect, to, '第一次回包必须是新值');
+      assert.equal(second.state.subscription.autoConnect, to, '第二次被并进同一条写入，回包仍必须是落盘后的值');
+
+      const mem = (await t.state()).subscription.autoConnect;
+      const disk = (await t.disk()).autoConnect;
+      assert.equal(mem, to, '内存必须与回包一致');
+      assert.equal(disk, to, '磁盘必须与回包一致');
+    } finally { t.kill(); }
+  }
 });
 
 test('写盘失败之后，后续写盘仍然能成功', async () => {
