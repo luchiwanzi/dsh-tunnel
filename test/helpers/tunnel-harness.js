@@ -43,7 +43,9 @@ export async function boot({
   await writeFile(stateFile, JSON.stringify(seed, null, 2));
 
   const worker = new Worker(entryPath, {
-    workerData: { dir, entry: path.join(root, process.env.TUNNEL_ENTRY || 'index.js') },
+    // path.resolve 而不是 join：TUNNEL_ENTRY 既可以是被测入口的相对路径，
+    // 也可以是另一个检出（对照实验）的绝对路径。
+    workerData: { dir, entry: path.resolve(root, process.env.TUNNEL_ENTRY || 'index.js') },
   });
 
   let nextId = 1;
@@ -87,10 +89,12 @@ export async function boot({
   const tool = (args) => send({ tool: { args } });
   /** 同一 tick 内并发发出多个请求，用于制造真实的队列竞态。 */
   const callBatch = (bodies) => send({ batch: bodies }, 60000);
+  /** 模拟宿主热重载：在同一个模块实例上再跑一遍 apply()。 */
+  const reapply = (afterMs = 0) => send({ reapply: { afterMs } });
   const state = async () => (await call({ action: 'state' })).state;
   const disk = async () => JSON.parse(await readFile(stateFile, 'utf8'));
   const wait = (ms) => send({ type: 'sleep', ms }, ms + 10000);
   const kill = () => { worker.terminate().catch(() => {}); };
 
-  return { call, callBatch, tool, state, disk, wait, kill, dir, stateFile };
+  return { call, callBatch, tool, reapply, state, disk, wait, kill, dir, stateFile };
 }
