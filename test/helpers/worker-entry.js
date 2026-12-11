@@ -11,11 +11,14 @@ import { pathToFileURL } from 'node:url';
 process.env.DSH_TUNNEL_DATA_DIR = workerData.dir;
 
 let apiHandler = null;
+// host 注册的工具定义留着：不然「工具路径」这段代码永远没有执行覆盖，
+// dispatch 里同一件事写错会被测试抓住，工具里写错却不会。
+let toolDefinition = null;
 const ctx = {
   logger: { info: () => {}, warn: () => {}, error: () => {} },
   effect(fn) { const d = fn(); return () => { if (typeof d === 'function') d(); }; },
   webServer: { register({ handler }) { apiHandler = handler; return () => {}; } },
-  tools: { register() { return () => {}; } },
+  tools: { register(tool) { toolDefinition = tool; return () => {}; } },
   connection: { requestRejection: () => undefined },
   subprocess: { spawn() { throw new Error('测试桩不应启动内核'); } },
 };
@@ -47,6 +50,16 @@ parentPort.on('message', async (msg) => {
     try {
       const results = await Promise.all(msg.batch.map((body) => call(body)));
       parentPort.postMessage({ id: msg.id, result: results });
+    } catch (error) {
+      parentPort.postMessage({ id: msg.id, error: String(error?.message ?? error) });
+    }
+    return;
+  }
+  // 直接执行 host 注册的智能体工具，走 tools.register 的那条真实代码路径。
+  if (msg.tool) {
+    try {
+      const result = await toolDefinition.execute(msg.tool.args, { signal: { throwIfAborted() {} } });
+      parentPort.postMessage({ id: msg.id, result });
     } catch (error) {
       parentPort.postMessage({ id: msg.id, error: String(error?.message ?? error) });
     }
