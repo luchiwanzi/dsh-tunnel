@@ -24,7 +24,12 @@ const ctx = {
 };
 
 const mod = await import(pathToFileURL(path.resolve(workerData.entry)).href);
-mod.apply(ctx, { corePath: 'C:/nonexistent/mihomo.exe' });
+// 宿主热重载时会在这个模块实例上再跑一遍 apply()：模块级 state/runtime 被重置，
+// loadState 重新从磁盘读。测试需要一个能重现那一刻的入口（见 reapply）。
+function activate() {
+  mod.apply(ctx, { corePath: 'C:/nonexistent/mihomo.exe' });
+}
+activate();
 
 function call(body) {
   return new Promise((resolve) => {
@@ -48,11 +53,32 @@ parentPort.on('message', async (msg) => {
   // 根本构不成并发，测不出队列竞态。
   if (msg.batch) {
     try {
-      const results = await Promise.all(msg.batch.map((body) => call(body)));
+      const results = await Promise.all(
+        msg.batch.map((body) => {
+          // 批里可以夹一个「重载」项：sync 立即重载（抢在本轮微任务之前），
+          // afterMs 延迟重载（让排队的写盘任务先入队、再换实例）。
+          if (body && typeof body.reapply === 'object') {
+            const after = Number.isFinite(body.reapply.afterMs) ? body.reapply.afterMs : 0;
+            if (after > 0) return new Promise((resolve) => setTimeout(() => { activate(); resolve({ ok: true }); }, after));
+            activate();
+            return Promise.resolve({ ok: true });
+          }
+          return call(body);
+        }),
+      );
       parentPort.postMessage({ id: msg.id, result: results });
     } catch (error) {
       parentPort.postMessage({ id: msg.id, error: String(error?.message ?? error) });
     }
+    return;
+  }
+  if (msg.reapply) {
+    // 单独一次重载：等价于宿主在运行时重跑 apply()。
+    if (Number.isFinite(msg.reapply.afterMs) && msg.reapply.afterMs > 0) {
+      await new Promise((r) => setTimeout(r, msg.reapply.afterMs));
+    }
+    activate();
+    parentPort.postMessage({ id: msg.id, result: { ok: true } });
     return;
   }
   // 直接执行 host 注册的智能体工具，走 tools.register 的那条真实代码路径。
