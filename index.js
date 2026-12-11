@@ -8,7 +8,7 @@
  */
 
 import { existsSync } from 'node:fs';
-import { chmod, copyFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { randomBytes } from 'node:crypto';
 import { isIP } from 'node:net';
@@ -21,6 +21,7 @@ import { normalizeForVisit, resolveRedirect } from './lib/redirect-policy.js';
 import { assertSafeTarget } from './lib/ssrf-guard.js';
 import { describePinned, pinIpv6OnlyServers } from './lib/resolve.js';
 import { addConnectWarning, clearConnectWarnings } from './lib/notices.js';
+import { renameWithRetry } from './lib/atomic-write.js';
 import {
   buildConfig,
   CORE_VERSION,
@@ -157,16 +158,31 @@ let taskQueue = Promise.resolve();
  * 把新值覆盖成旧的。
  */
 let saveChain = Promise.resolve();
+/**
+ * 写盘链的实例代号，每次 apply() 递增。
+ *
+ * 热重载时宿主会在同一个模块实例上再跑一遍 apply()，而旧实例可能还有写盘任务
+ * 排在 saveChain 上。那些任务执行时读到的是**新实例**的 state —— 重载刚把
+ * state 重置成空、loadState 还没填回来，于是旧任务把空状态写进磁盘，覆盖掉
+ * 刚落盘的用户数据。写盘任务带上自己的代号、执行时比对，就能让旧实例的写入
+ * 直接作废，而不是拿它去覆盖新状态。
+ */
+let stateEpoch = 0;
 /** 启动自动连接的定时器句柄：apply/shutdown 要能取消它，避免旧实例的定时器打进新实例。 */
 let autoConnectTimer = null;
 /**
- * 链上最后一个「已排队但还没提交到 state」的自动连接值；null 表示没有排队。
+ * 链上最后一个「已排队但还没提交到 state」的自动连接写入；null 表示没有排队。
  *
  * 存在的原因见 rememberAutoConnect：那里是「先落盘、成功后再提交内存」，
  * 所以 state.autoConnect 在整个写盘期间停在旧值，不能拿它做「值没变就跳过」
  * 的判据 —— 那会把用户的连续点击判成重复并静默丢弃。
+ *
+ * `promise` 是这条写入自己的成败：同值的第二次点击必须等它落定再回包，否则
+ * 回来的还是提交前的旧值（界面显示未勾选、磁盘却是勾选）。
+ *
+ * @type {{ value: boolean, promise: Promise<void> } | null}
  */
-let pendingAutoConnectValue = null;
+let pendingAutoConnect = null;
 let httpProxyPromise;
 let shutdownPromise;
 let hostContext;
@@ -239,7 +255,10 @@ export function apply(ctx, config = {}) {
     clearTimeout(autoConnectTimer);
     autoConnectTimer = null;
   }
-  pendingAutoConnectValue = null;
+  pendingAutoConnect = null;
+  // 旧实例排在 saveChain 上的写盘任务从这里开始作废：重载后的 state 还是空的，
+  // 让它们照常执行就是用空状态覆盖磁盘（见 stateEpoch）。
+  stateEpoch += 1;
   shutdownPromise = undefined;
   taskQueue = Promise.resolve();
   httpProxyPromise = undefined;
@@ -492,16 +511,28 @@ function serializeState(overrides) {
  *
  * 这条链与 taskQueue 无关，所以开关依然能立刻落盘，慢订阅拖不住它。
  *
+ * 链任务开始先等 `ready`：apply() 一进来就把 state 重置成空，loadState 要过
+ * 几个 I/O 才填回来；这个窗口里取快照会把空状态写进磁盘。再比对一次
+ * `stateEpoch`：热重载之前排进来的任务属于上一个实例，不许用它的名义写盘。
+ *
  * 返回的 promise 对该次调用自身的结果负责：谁 await 谁拿到自己的错误。
  */
 function saveState() {
-  const run = saveChain.then(() => writeStateFile(serializeState()));
+  const epoch = stateEpoch;
+  const run = saveChain.then(async () => {
+    await ready;
+    if (epoch !== stateEpoch) throw new Error('插件已重新加载，本次状态写入已作废');
+    return writeStateFile(serializeState());
+  });
   // 链条自身只承载顺序，不承载错误：一次写失败不能让它后面的每一次都失败。
   saveChain = run.catch(() => {});
   return run;
 }
 
-/** 原子写 state.json：临时文件 + rename，失败时清掉临时文件。 */
+/**
+ * 原子写 state.json：临时文件 + rename（瞬时占用会退避重试，见 lib/atomic-write.js），
+ * 失败时清掉临时文件。
+ */
 async function writeStateFile(body) {
   await mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
   await chmod(DATA_DIR, 0o700).catch(() => {});
@@ -509,31 +540,10 @@ async function writeStateFile(body) {
   try {
     await writeFile(temporary, body, { mode: 0o600 });
     await chmod(temporary, 0o600).catch(() => {});
-    await renameIntoPlace(temporary, STATE_PATH);
+    await renameWithRetry(temporary, STATE_PATH);
     await chmod(STATE_PATH, 0o600).catch(() => {});
   } finally {
     await rm(temporary, { force: true }).catch(() => {});
-  }
-}
-
-/**
- * rename 到 state.json，遇到 Windows 的瞬时占用重试几次。
- *
- * 串行化之后这里已经不会和自己人撞车了；剩下的 EPERM/EBUSY 来自外部 ——
- * 杀毒软件/索引器正好在扫刚写完的临时文件是 Windows 上很常见的一种。
- * state.json 是用户唯一的一份本地状态，为一次瞬时占用把整次设置丢掉不值得，
- * 但也不能无限重试：三次之后仍失败就如实抛错。
- */
-async function renameIntoPlace(from, to) {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await rename(from, to);
-      return;
-    } catch (error) {
-      const code = error?.code;
-      if (attempt >= 2 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 20 * (attempt + 1)));
-    }
   }
 }
 
@@ -1078,13 +1088,30 @@ async function clearSubscription() {
  */
 async function rememberAutoConnect(next) {
   const value = next === true;
-  // 判据比的是「链上最后一个待提交值」，不是 state.autoConnect。
+  // 判据比的是「链上最后一个待提交的写入」，不是 state.autoConnect。
   //
   // 这里是「先落盘、成功后才提交内存」，所以写盘期间 state.autoConnect 仍是
   // 旧值。若拿它做早退判据，同 tick 连点两下（勾上 → 取消）时第二下会看到
   // 旧值 false 恰好等于自己要写的 false 而直接返回，用户的最后一次点击被
   // 静默丢弃，随后第一下提交 true —— 磁盘与用户意图相反，重启后会自己连上。
-  if ((pendingAutoConnectValue ?? state.autoConnect) === value) return;
+  const queued = pendingAutoConnect;
+  if (queued !== null && queued.value === value) {
+    // 同一个值已经在链上了：不要重复写盘，但**也不能就这样返回**。
+    //
+    // 早退那一刻 state.autoConnect 还是提交前的旧值，dispatch 会拿它构造回包
+    // （publicState 读的就是 state.autoConnect），于是第二次回包与内存/磁盘
+    // 正好相反：界面把复选框改回未勾选，磁盘却已经勾选，下次启动自己连上。
+    // 等价于这次点击什么都没得到，只能等那一条写入落定再回包。
+    try {
+      await queued.promise;
+    } catch (error) {
+      throw new Error(`保存自动连接设置失败：${errorMessage(error)}`);
+    }
+    return;
+  }
+  // 链上排着别的值（或什么都没排）时，只有当内存已经是这个值才可以跳过；
+  // 排着别的值就必须排进去，否则下一次提交会把它覆盖成别的值。
+  if (queued === null && state.autoConnect === value) return;
   // **先落盘、成功之后再提交内存。**
   //
   // 不能「先改内存、失败再回滚」：回滚之前，另一个并发写入可能已经把乐观值
@@ -1094,21 +1121,31 @@ async function rememberAutoConnect(next) {
   //
   // 所以写和提交放在**同一个链任务**里：下一条写入一定在提交之后才取快照。
   // 写失败时内存从未改变，不需要回滚，三份状态（界面/内存/磁盘）天然一致。
-  pendingAutoConnectValue = value;
+  const epoch = stateEpoch;
+  /** @type {{ value: boolean, promise: Promise<void> }} */
+  const entry = { value, promise: undefined };
   const run = saveChain.then(async () => {
+    // 与 saveState 同理：loadState 完成前 state 是空的，取快照会写坏磁盘。
+    await ready;
+    if (epoch !== stateEpoch) throw new Error('插件已重新加载，本次写入已作废');
     await writeStateFile(serializeState({ autoConnect: value }));
+    // 写盘期间可能发生了热重载：这时把值提交进 state 就是往新实例的状态里塞
+    // 旧实例的结果，新实例随后 loadState 读到的磁盘内容反而是对的。
+    if (epoch !== stateEpoch) throw new Error('插件已重新加载，本次写入已作废');
     state.autoConnect = value;
-    // 只有它仍是最后一个待提交值时才清空：后面可能已经排了更新的点击。
-    if (pendingAutoConnectValue === value) pendingAutoConnectValue = null;
+    // 只有它仍是最后一条待提交写入时才清空：后面可能已经排了更新的点击。
+    if (pendingAutoConnect === entry) pendingAutoConnect = null;
   });
+  entry.promise = run;
+  pendingAutoConnect = entry;
   saveChain = run.catch(() => {});
   try {
     await run;
   } catch (error) {
     // 这个开关没有「本轮生效」这一说：它唯一的用途就是下次启动时被读回来。
     // 写盘失败 = 这次点击什么也没做，必须让请求失败，界面才能显示错误。
-    // 待提交值同样要清掉：这次没写成功，下一次同值点击不能被当成重复跳过。
-    if (pendingAutoConnectValue === value) pendingAutoConnectValue = null;
+    // 待提交写入同样要清掉：这次没写成功，下一次同值点击不能被当成重复跳过。
+    if (pendingAutoConnect === entry) pendingAutoConnect = null;
     throw new Error(`保存自动连接设置失败：${errorMessage(error)}`);
   }
 }
