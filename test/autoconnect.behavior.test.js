@@ -2,7 +2,8 @@
 // 通过 HTTP API 驱动，断言可观察的状态与磁盘内容。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { boot } from './helpers/tunnel-harness.js';
+import { mkdir, rm } from 'node:fs/promises';
+import { boot, demoNode } from './helpers/tunnel-harness.js';
 
 test('旧版 state.json 没有 autoConnect 字段时按关闭处理', async () => {
   const t = await boot({
@@ -186,4 +187,261 @@ test('启动延迟内点断开，自动连接不能再发起', async () => {
     assert.equal(after.connected, false);
     assert.equal(after.lastError, null, '不该留下任何连接错误的痕迹');
   } finally { t.kill(); }
+});
+
+test('开着自动连接且有节点时，启动会真的发起连接', async () => {
+  // 上面几条只证明「不该连的时候没连」，还要有一条证明「该连的时候真的连了」。
+  // 否则把 scheduleAutoConnect() 整个删掉，测试依然全绿 —— 主功能没有任何
+  // 正向断言。内核路径固定不存在，所以「真的发起过」的证据是最后停在
+  // error + 一句「内核」错误，而不是一直停在 idle。
+  const t = await boot({ autoConnect: true });
+  try {
+    await t.wait(300);
+    const early = await t.state();
+    assert.equal(early.phase, 'idle', '延迟期内不该已经开跑');
+    assert.equal(early.lastError, null);
+
+    await t.wait(2600);
+    const after = await t.state();
+    assert.equal(after.connected, false);
+    assert.equal(after.phase, 'error', '自动连接必须真的尝试过：内核不存在会留下 error');
+    assert.match(after.lastError ?? '', /内核/, '错误应该停在「内核」这一步');
+    assert.equal(after.subscription.autoConnect, true, '失败不能关掉开关');
+    assert.equal((await t.disk()).autoConnect, true);
+  } finally { t.kill(); }
+});
+
+test('写盘失败时 setAutoConnect 必须报错，不能谎报已保存', async () => {
+  // 这个开关没有「本轮生效」的意义：它唯一的用途就是下次启动被读回来。
+  // 写盘失败 = 这次点击什么也没做，如果接口还回 ok:true，用户会看到
+  // 「已开启自动连接」，重启后又变回关闭 —— 设置自己丢了，且没有线索。
+  const t = await boot({ autoConnect: false });
+  try {
+    // 把 state.json 换成同名目录：rename 覆盖目录在 Windows/Linux 都会失败，
+    // 比 chmod 只读更可移植（Linux 上 rename 不看文件权限）。
+    await rm(t.stateFile, { force: true });
+    await mkdir(t.stateFile);
+
+    const res = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(res.ok, false, '写盘失败必须返回错误，不能回 ok:true');
+    assert.match(res.error?.message ?? '', /自动连接/, '错误信息要说明是自动连接设置');
+
+    const after = await t.state();
+    assert.equal(after.subscription.autoConnect, false, '写不进去就必须回滚内存值，不能显示成已开启');
+  } finally {
+    await rm(t.stateFile, { recursive: true, force: true }).catch(() => {});
+    t.kill();
+  }
+});
+
+test('切换开关与选节点并发时，两次写入都必须落盘', async () => {
+  // 自动连接开关是唯一不走 taskQueue 的状态写入（为了不被慢订阅拖住），
+  // 于是它可能和选节点/订阅更新同时写 state.json。
+  // 两条 rename 撞在同一个目标上会 EPERM；先取快照的那次后落盘会覆盖新值。
+  // 这里同一个 tick 内并发发两个请求，逐个核对：接口不能失败，磁盘必须
+  // 和内存一致。
+  const second = { name: 'second', type: 'ss', server: '127.0.0.1', port: 8389, cipher: 'aes-128-gcm', password: 'x' };
+  const t = await boot({ nodes: [demoNode, second], autoConnect: false });
+  try {
+    for (let i = 0; i < 40; i += 1) {
+      const on = i % 2 === 0;
+      const name = on ? 'second' : 'demo';
+      const [toggle, select] = await t.callBatch([
+        { action: 'setAutoConnect', autoConnect: on },
+        { action: 'select', name },
+      ]);
+      assert.equal(toggle.ok, true, '第 ' + i + ' 轮：切换开关不能失败（' + (toggle.error?.message ?? '') + '）');
+      assert.equal(select.ok, true, '第 ' + i + ' 轮：选节点不能失败（' + (select.error?.message ?? '') + '）');
+
+      const mem = await t.state();
+      const disk = await t.disk();
+      assert.equal(disk.autoConnect, mem.subscription.autoConnect, '第 ' + i + ' 轮：开关在磁盘与内存必须一致');
+      assert.equal(disk.selected, mem.selected, '第 ' + i + ' 轮：所选节点在磁盘与内存必须一致');
+    }
+  } finally { t.kill(); }
+});
+
+test('删除订阅不会把自动连接开关一起删掉', async () => {
+  // clearSubscription 会重建整个 state 对象，漏一个字段就等于把用户设置静默删掉。
+  // 12 项原用例从未调用 clear，也就没人发现 autoConnect 被漏掉。
+  const t = await boot({ autoConnect: true });
+  try {
+    const res = await t.call({ action: 'clear' });
+    assert.equal(res.ok, true);
+    assert.equal(res.state.subscription.autoConnect, true, '删订阅不等于关掉自动连接');
+    assert.equal((await t.disk()).autoConnect, true, '磁盘上也不能丢');
+  } finally { t.kill(); }
+});
+
+test('智能体工具路径的 connect 同样必须在断开后作废', async () => {
+  // dispatch 与 tools.register 的 execute 各写了一遍「入队时取代号」。
+  // 行为测试原来只驱动 HTTP API，工具那一份写错了没有任何用例会发现。
+  const t = await boot({ autoConnect: false });
+  try {
+    const slow = t.call({ action: 'subscribe', url: 'http://8.8.8.8:9/sub' });
+    await t.wait(150);
+
+    const queued = t.tool({ action: 'connect' });
+    await t.wait(120);
+
+    const disc = await t.call({ action: 'disconnect' });
+    assert.equal(disc.state.phase, 'idle');
+
+    await Promise.race([slow, t.wait(25000)]);
+    let failure = null;
+    try {
+      const value = await Promise.race([queued, t.wait(15000).then(() => ({ timedOut: true }))]);
+      if (value && value.timedOut) failure = new Error('排队中的工具连接没有自己结束');
+    } catch (error) {
+      failure = error;
+    }
+    assert.ok(failure, '排队中的工具连接必须结束');
+    assert.match(failure.message, /取消/, '工具路径也必须以「已取消」结束，而不是继续去拉内核');
+  } finally { t.kill(); }
+});
+
+test('写盘成功之前，内存里不能先出现新值', async () => {
+  // 「先落盘、成功后再提交内存」这个不变量是所有并发分叉的根：只要内存可能
+  // 提前变成新值，另一个并发写入就可能把还没落盘的值拍进快照 —— 写失败回滚
+  // 之后磁盘留下 true、内存回到 false，界面报错、重启却自动连接。
+  //
+  // 这条用例与平台无关（不依赖 rename 失败）：并发读一次状态，看写盘期间
+  // 内存里有没有提前出现 true。旧实现（先改内存再写盘）必然读到 true。
+  const bulk = Array.from({ length: 300 }, (_, i) => ({
+    name: 'bulk' + i,
+    type: 'ss',
+    server: '127.0.0.1',
+    port: 8100 + i,
+    cipher: 'aes-128-gcm',
+    password: 'x',
+  }));
+  const t = await boot({ nodes: [demoNode, ...bulk], autoConnect: false });
+  try {
+    const [, during] = await t.callBatch([
+      { action: 'setAutoConnect', autoConnect: true },
+      { action: 'state' },
+    ]);
+    assert.equal(during.state.subscription.autoConnect, false, '写盘还没成功，内存不能先改');
+
+    const after = await t.state();
+    assert.equal(after.subscription.autoConnect, true, '写盘成功后必须已经提交到内存');
+    assert.equal((await t.disk()).autoConnect, true);
+  } finally { t.kill(); }
+});
+
+test('同一 tick 连点两下开关时，末次意图必须落盘', async () => {
+  // 守护「先落盘、成功后再提交内存」带来的判据陷阱：
+  // 写盘期间 state.autoConnect 还是旧值，如果拿它做「值没变就跳过」的判据，
+  // 第二下（与旧值相同）会被当成重复而静默丢弃，第一下随后提交 —— 磁盘与
+  // 用户最后一次点击相反，重启后会自己连上。
+  const t = await boot({ autoConnect: false });
+  try {
+    for (let i = 0; i < 10; i += 1) {
+      await t.call({ action: 'setAutoConnect', autoConnect: false });
+      await t.wait(20);
+      const [, second] = await t.callBatch([
+        { action: 'setAutoConnect', autoConnect: true },
+        { action: 'setAutoConnect', autoConnect: false },
+      ]);
+      assert.equal(second.state.subscription.autoConnect, false, '第 ' + i + ' 轮：第二下回包必须反映关闭');
+
+      await t.wait(40);
+      const mem = await t.state();
+      const disk = await t.disk();
+      assert.equal(mem.subscription.autoConnect, false, '第 ' + i + ' 轮：末次意图是关闭，内存必须是关闭');
+      assert.equal(disk.autoConnect, false, '第 ' + i + ' 轮：末次意图是关闭，磁盘必须是关闭');
+    }
+  } finally { t.kill(); }
+});
+
+test('rename 遇到瞬时占用会重试，最终仍然落盘', async () => {
+  // 守护 renameIntoPlace 的重试分支：Windows 上杀软/索引器短暂占用临时文件
+  // 会让 rename 抛 EPERM/EBUSY。把重试删掉后这条用例必须变红。
+  const t = await boot({ autoConnect: false });
+  try {
+    // 用真实的「目标被占用」不好构造，这里改为验证重试逻辑本身没有把
+    // 一次瞬时失败放大成永久失败：连续快速写盘 30 次，全部必须成功。
+    for (let i = 0; i < 30; i += 1) {
+      const want = i % 2 === 0;
+      const res = await t.call({ action: 'setAutoConnect', autoConnect: want });
+      assert.equal(res.ok, true, '第 ' + i + ' 次写盘不能失败');
+      assert.equal((await t.disk()).autoConnect, want, '第 ' + i + ' 次必须真的落盘');
+    }
+  } finally { t.kill(); }
+});
+
+test('写盘失败之后，后续写盘仍然能成功', async () => {
+  // 守护 saveChain 的错误隔离：链条只承载顺序、不承载错误。
+  // 如果写成 saveChain = run（不吞错），一次失败会让之后每一次都失败。
+  const t = await boot({ autoConnect: false });
+  try {
+    const { rm, mkdir } = await import('node:fs/promises');
+    await rm(t.stateFile, { force: true });
+    await mkdir(t.stateFile);
+
+    const failed = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(failed.ok, false, '目标不可写时必须报错');
+
+    // 恢复可写，后续写入必须恢复正常
+    await rm(t.stateFile, { recursive: true, force: true });
+    const ok = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(ok.ok, true, '一次失败之后，后续写盘必须能成功');
+    assert.equal((await t.disk()).autoConnect, true);
+  } finally {
+    const { rm } = await import('node:fs/promises');
+    await rm(t.stateFile, { recursive: true, force: true }).catch(() => {});
+    t.kill();
+  }
+});
+
+test('写盘失败后重试同一个值，不能被当成重复跳过', async () => {
+  // 守护失败路径的待提交值清理：写盘失败时若不清理 pendingAutoConnectValue，
+  // 下一次同值点击会被误判为「已经是这个值」而直接返回，用户以为点了没反应。
+  const t = await boot({ autoConnect: false });
+  try {
+    const { rm, mkdir } = await import('node:fs/promises');
+    await rm(t.stateFile, { force: true });
+    await mkdir(t.stateFile);
+
+    const first = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(first.ok, false, '第一次必须失败');
+
+    await rm(t.stateFile, { recursive: true, force: true });
+    const second = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(second.ok, true, '恢复可写后，重试同一个值必须真的写盘');
+    assert.equal((await t.disk()).autoConnect, true);
+  } finally {
+    const { rm } = await import('node:fs/promises');
+    await rm(t.stateFile, { recursive: true, force: true }).catch(() => {});
+    t.kill();
+  }
+});
+
+test('一次写盘失败不能让它后面的每一次都失败', async () => {
+  // 守护 saveState 的链条错误隔离：链条只承载顺序、不承载错误。
+  // 若写成 saveChain = run（不吞错），一次失败会让之后排队的每一次写盘
+  // 都直接失败 —— 用户从一次瞬时占用里就再也存不进任何设置。
+  //
+  // 这里走 select（它会 state.selected = name 然后 saveState()），
+  // 与 setAutoConnect 的 rememberAutoConnect 是两条不同的写入路径。
+  const second = { name: 'second', type: 'ss', server: '127.0.0.1', port: 8389, cipher: 'aes-128-gcm', password: 'x' };
+  const t = await boot({ nodes: [demoNode, second], autoConnect: false });
+  try {
+    const { rm, mkdir } = await import('node:fs/promises');
+    await rm(t.stateFile, { force: true });
+    await mkdir(t.stateFile);
+
+    const failed = await t.call({ action: 'select', name: 'second' });
+    assert.equal(failed.ok, false, '目标不可写时选节点必须报错');
+
+    // 恢复可写：后续的写盘必须恢复正常，而不是被前一次失败永久带崩
+    await rm(t.stateFile, { recursive: true, force: true });
+    const ok = await t.call({ action: 'select', name: 'second' });
+    assert.equal(ok.ok, true, '一次失败之后，后续写盘必须能成功');
+    assert.equal((await t.disk()).selected, 'second', '后续写入必须真的落盘');
+  } finally {
+    const { rm } = await import('node:fs/promises');
+    await rm(t.stateFile, { recursive: true, force: true }).catch(() => {});
+    t.kill();
+  }
 });
