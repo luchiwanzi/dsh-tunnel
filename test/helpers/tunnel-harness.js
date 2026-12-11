@@ -83,6 +83,8 @@ export async function boot({
   });
 
   const call = (body) => send({ body });
+  /** 走 tools.register 注册的智能体工具（tunnel_connection）。 */
+  const tool = (args) => send({ tool: { args } });
   /** 同一 tick 内并发发出多个请求，用于制造真实的队列竞态。 */
   const callBatch = (bodies) => send({ batch: bodies }, 60000);
   const state = async () => (await call({ action: 'state' })).state;
@@ -90,5 +92,5 @@ export async function boot({
   const wait = (ms) => send({ type: 'sleep', ms }, ms + 10000);
   const kill = () => { worker.terminate().catch(() => {}); };
 
-  return { call, callBatch, state, disk, wait, kill, dir, stateFile };
+  return { call, callBatch, tool, state, disk, wait, kill, dir, stateFile };
 }
