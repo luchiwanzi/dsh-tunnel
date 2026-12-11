@@ -148,6 +148,25 @@ const runtime = {
 
 let ready = Promise.resolve();
 let taskQueue = Promise.resolve();
+/**
+ * state.json 的写盘链。
+ *
+ * 和 taskQueue 是两条独立的串行链：开关不排队（见 dispatch 的 setAutoConnect）、
+ * 但要和「选节点 / 订阅更新 / 连接收尾」这些写在同一条链上，否则两次 rename
+ * 会撞在同一个目标上 —— Windows 直接 EPERM，而且先取快照的那次可能后落盘，
+ * 把新值覆盖成旧的。
+ */
+let saveChain = Promise.resolve();
+/** 启动自动连接的定时器句柄：apply/shutdown 要能取消它，避免旧实例的定时器打进新实例。 */
+let autoConnectTimer = null;
+/**
+ * 链上最后一个「已排队但还没提交到 state」的自动连接值；null 表示没有排队。
+ *
+ * 存在的原因见 rememberAutoConnect：那里是「先落盘、成功后再提交内存」，
+ * 所以 state.autoConnect 在整个写盘期间停在旧值，不能拿它做「值没变就跳过」
+ * 的判据 —— 那会把用户的连续点击判成重复并静默丢弃。
+ */
+let pendingAutoConnectValue = null;
 let httpProxyPromise;
 let shutdownPromise;
 let hostContext;
@@ -214,6 +233,13 @@ export function apply(ctx, config = {}) {
     // 自动连接同理：这里先置 false，真正的值由 loadState 从磁盘读回。
     autoConnect: false,
   };
+  // 上一个实例可能还留着一个没到点的自动连接定时器：它跑起来会对着新实例的
+  // runtime 发起连接（代号在 apply 里刚归零，比对永远成立），必须取消。
+  if (autoConnectTimer !== null) {
+    clearTimeout(autoConnectTimer);
+    autoConnectTimer = null;
+  }
+  pendingAutoConnectValue = null;
   shutdownPromise = undefined;
   taskQueue = Promise.resolve();
   httpProxyPromise = undefined;
@@ -413,11 +439,23 @@ async function loadState() {
   if (!loadable.some((node) => node.name === state.selected)) state.selected = loadable[0]?.name ?? '';
 }
 
-async function saveState() {
-  await mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
-  await chmod(DATA_DIR, 0o700).catch(() => {});
-  const temporary = `${STATE_PATH}.${randomBytes(4).toString('hex')}.tmp`;
-  const body = JSON.stringify(
+/**
+ * 把 state 序列化成 state.json 的内容。
+ *
+ * 快照在**写链任务真正执行时**才取（见 saveState / rememberAutoConnect），
+ * 不在调用时取：串行化之后不会再出现「先调的旧快照后落盘」，而执行时取
+ * 能让最后一次写入一定带上最新的内存状态。`overrides` 给「还没有提交到
+ * state、但要先写盘」的值用（自动连接开关就是这么写的）。
+ *
+ * @param {{autoConnect?: boolean}} [overrides]
+ * @returns {string}
+ */
+function serializeState(overrides) {
+  const autoConnect =
+    overrides !== undefined && typeof overrides.autoConnect === 'boolean'
+      ? overrides.autoConnect
+      : state.autoConnect === true;
+  return JSON.stringify(
     {
       version: 1,
       subscriptionUrl: state.subscriptionUrl,
@@ -432,18 +470,70 @@ async function saveState() {
       ipv6: state.ipv6 === true,
       directHosts: Array.isArray(state.directHosts) ? state.directHosts : [],
       // 落盘的就是用户设置本身，启动时按它决定要不要自动连接。
-      autoConnect: state.autoConnect === true,
+      autoConnect,
     },
     null,
     2,
   );
+}
+
+/**
+ * 把当前 state 写进 state.json。
+ *
+ * 两件事必须一起成立，缺一个都会丢用户数据：
+ *
+ * 1. **写盘串行**：state.json 是用户唯一的一份本地状态。Windows 上两次 rename
+ *    同时指向同一个目标会失败（EPERM），而「自动连接开关」是唯一不经过
+ *    taskQueue 的状态写入（见 dispatch），必须靠这一层保证它不会和
+ *    选节点/订阅更新/连接收尾互相踩。
+ * 2. **快照在链任务里取**：串行化之后写入顺序已经是确定的，执行时取快照
+ *    能保证最后一条写入一定带最新内存值；反过来，调用时取快照会让「排在
+ *    后面的写入带着更旧的快照」成为可能。
+ *
+ * 这条链与 taskQueue 无关，所以开关依然能立刻落盘，慢订阅拖不住它。
+ *
+ * 返回的 promise 对该次调用自身的结果负责：谁 await 谁拿到自己的错误。
+ */
+function saveState() {
+  const run = saveChain.then(() => writeStateFile(serializeState()));
+  // 链条自身只承载顺序，不承载错误：一次写失败不能让它后面的每一次都失败。
+  saveChain = run.catch(() => {});
+  return run;
+}
+
+/** 原子写 state.json：临时文件 + rename，失败时清掉临时文件。 */
+async function writeStateFile(body) {
+  await mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
+  await chmod(DATA_DIR, 0o700).catch(() => {});
+  const temporary = `${STATE_PATH}.${randomBytes(4).toString('hex')}.tmp`;
   try {
     await writeFile(temporary, body, { mode: 0o600 });
     await chmod(temporary, 0o600).catch(() => {});
-    await rename(temporary, STATE_PATH);
+    await renameIntoPlace(temporary, STATE_PATH);
     await chmod(STATE_PATH, 0o600).catch(() => {});
   } finally {
     await rm(temporary, { force: true }).catch(() => {});
+  }
+}
+
+/**
+ * rename 到 state.json，遇到 Windows 的瞬时占用重试几次。
+ *
+ * 串行化之后这里已经不会和自己人撞车了；剩下的 EPERM/EBUSY 来自外部 ——
+ * 杀毒软件/索引器正好在扫刚写完的临时文件是 Windows 上很常见的一种。
+ * state.json 是用户唯一的一份本地状态，为一次瞬时占用把整次设置丢掉不值得，
+ * 但也不能无限重试：三次之后仍失败就如实抛错。
+ */
+async function renameIntoPlace(from, to) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      const code = error?.code;
+      if (attempt >= 2 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 20 * (attempt + 1)));
+    }
   }
 }
 
@@ -988,17 +1078,38 @@ async function clearSubscription() {
  */
 async function rememberAutoConnect(next) {
   const value = next === true;
-  if (state.autoConnect === value) return;
-  state.autoConnect = value;
+  // 判据比的是「链上最后一个待提交值」，不是 state.autoConnect。
+  //
+  // 这里是「先落盘、成功后才提交内存」，所以写盘期间 state.autoConnect 仍是
+  // 旧值。若拿它做早退判据，同 tick 连点两下（勾上 → 取消）时第二下会看到
+  // 旧值 false 恰好等于自己要写的 false 而直接返回，用户的最后一次点击被
+  // 静默丢弃，随后第一下提交 true —— 磁盘与用户意图相反，重启后会自己连上。
+  if ((pendingAutoConnectValue ?? state.autoConnect) === value) return;
+  // **先落盘、成功之后再提交内存。**
+  //
+  // 不能「先改内存、失败再回滚」：回滚之前，另一个并发写入可能已经把乐观值
+  // 拍进它的快照并排在后面，于是磁盘留下 true、内存回到 false —— 界面报错，
+  // 重启却自动连接，方向正好反了。也不能「写完再改内存」但把提交留在链外：
+  // 提交与下一条写入之间仍有窗口。
+  //
+  // 所以写和提交放在**同一个链任务**里：下一条写入一定在提交之后才取快照。
+  // 写失败时内存从未改变，不需要回滚，三份状态（界面/内存/磁盘）天然一致。
+  pendingAutoConnectValue = value;
+  const run = saveChain.then(async () => {
+    await writeStateFile(serializeState({ autoConnect: value }));
+    state.autoConnect = value;
+    // 只有它仍是最后一个待提交值时才清空：后面可能已经排了更新的点击。
+    if (pendingAutoConnectValue === value) pendingAutoConnectValue = null;
+  });
+  saveChain = run.catch(() => {});
   try {
-    await saveState();
+    await run;
   } catch (error) {
-    // 写盘失败不回滚内存值：本轮行为以内存为准，下次启动恢复旧值
-    // 总好过整个断开/连接流程因为一个 state.json 而失败。
-    const logger = hostContext?.logger;
-    if (logger && typeof logger.warn === 'function') {
-      logger.warn('tunnel: 保存自动连接设置失败：' + errorMessage(error));
-    }
+    // 这个开关没有「本轮生效」这一说：它唯一的用途就是下次启动时被读回来。
+    // 写盘失败 = 这次点击什么也没做，必须让请求失败，界面才能显示错误。
+    // 待提交值同样要清掉：这次没写成功，下一次同值点击不能被当成重复跳过。
+    if (pendingAutoConnectValue === value) pendingAutoConnectValue = null;
+    throw new Error(`保存自动连接设置失败：${errorMessage(error)}`);
   }
 }
 
@@ -1025,7 +1136,8 @@ function scheduleAutoConnect() {
   const epoch = runtime.userDisconnectEpoch;
   // 延后一拍再连：apply() 期间 webServer / subprocess 刚注册好，立刻
   // 拉内核容易撞上宿主还在初始化的窗口。unref 保证它不会拖住宿主退出。
-  const timer = setTimeout(() => {
+  autoConnectTimer = setTimeout(() => {
+    autoConnectTimer = null;
     if (runtime.disposed || runtime.connected || state.autoConnect !== true) return;
     // 这 1.2 秒里用户点过断开，就别再连了。
     if (epoch !== runtime.userDisconnectEpoch) return;
@@ -1038,7 +1150,7 @@ function scheduleAutoConnect() {
       if (logger && typeof logger.warn === 'function') logger.warn('tunnel: 自动连接失败：' + message);
     });
   }, AUTO_CONNECT_DELAY_MS);
-  timer.unref?.();
+  autoConnectTimer.unref?.();
 }
 
 /**
@@ -1645,6 +1757,10 @@ async function shutdown() {
   if (shutdownPromise !== undefined) return shutdownPromise;
   shutdownPromise = (async () => {
     runtime.disposed = true;
+    if (autoConnectTimer !== null) {
+      clearTimeout(autoConnectTimer);
+      autoConnectTimer = null;
+    }
     await teardownRuntime();
   })();
   return shutdownPromise;
