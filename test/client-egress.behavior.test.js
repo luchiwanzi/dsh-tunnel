@@ -468,3 +468,114 @@ test('删除订阅后 autoConnect 仍为 true 时，开关必须还能关掉（C
     harness.restore();
   }
 });
+
+
+test('取消后立刻重连：旧 connect 回包不能清掉新请求的 busy（B1）', async () => {
+  const pending = [];
+  const harness = mountSettings(null, 'zh', (body, _count, requests) => {
+    if (body.action === 'state') {
+      const hasConnect = requests.some((item) => item.action === 'connect');
+      return { ok: true, json: async () => ({ ok: true, state: baseState({ phase: hasConnect ? 'starting' : 'idle' }) }) };
+    }
+    if (body.action === 'connect') return new Promise((resolve) => { pending.push(resolve); });
+    if (body.action === 'disconnect') return { ok: true, json: async () => ({ ok: true, state: baseState({ phase: 'idle' }) }) };
+    return { ok: true, json: async () => ({ ok: true, state: baseState() }) };
+  });
+  try {
+    await harness.view.flush();
+    findByText(harness.view.tree, '连接').props.onClick();
+    await harness.view.flush();
+    findByText(harness.view.tree, '取消').props.onClick();
+    await harness.view.flush();
+
+    findByText(harness.view.tree, '连接').props.onClick();
+    await harness.view.flush();
+    assert.ok(findByText(harness.view.tree, '取消') !== null, '第二次 connect 进行中');
+
+    // 第一次 connect 现在才回「已取消」：它的 finally 不能把第二次的 busy 清掉。
+    pending[0]({ ok: false, json: async () => ({ ok: false, error: { code: 'tunnel-cancelled', message: '连接已取消' } }) });
+    await harness.view.flush();
+    assert.ok(findByText(harness.view.tree, '取消') !== null, '旧回包不能把新请求的 busy 清成空闲');
+  } finally { harness.restore(); }
+});
+
+test('首次 state 失败后心跳成功，不能一直挂着红色操作失败（B2）', async () => {
+  const harness = mountSettings((_body, count) => {
+    if (count === 1) throw new Error('backend not ready');
+    return baseState();
+  });
+  try {
+    await harness.view.flush();
+    assert.match(textOf(harness.view.tree), /backend not ready/);
+    await harness.view.flush(2300);
+    const text = textOf(harness.view.tree);
+    assert.doesNotMatch(text, /backend not ready/, '拿到快照后加载错误必须消失');
+    assert.equal(
+      find(harness.view.tree, (node) => typeof node.props?.className === 'string' && node.props.className.includes('dshtunnel-alert error')),
+      null,
+      '不能挂红色错误条',
+    );
+  } finally { harness.restore(); }
+});
+
+test('后端崩溃后，旧的绿色「已连接」完成提示必须消失（B2）', async () => {
+  let crashed = false;
+  const harness = mountSettings((body) => {
+    if (crashed) return baseState({ phase: 'error', connected: false, lastError: 'mihomo 已退出' });
+    if (body.action === 'connect') return baseState({ phase: 'connected', connected: true, port: 17900, egress: { status: 'ok', message: null, latencyMs: 1 } });
+    return baseState({ phase: 'idle' });
+  });
+  try {
+    await harness.view.flush();
+    findByText(harness.view.tree, '连接').props.onClick();
+    await harness.view.flush();
+    assert.match(textOf(harness.view.tree), /已连接/, '连接成功提示先出现');
+    crashed = true;
+    await harness.view.flush(2300);
+    const text = textOf(harness.view.tree);
+    assert.match(text, /需要处理|错误/, '状态行应已变成错误');
+    assert.doesNotMatch(text, /完成: 已连接/, '旧的成功提示不能挂在错误状态旁边');
+  } finally { harness.restore(); }
+});
+
+test('订阅没给 total 时流量显示未知，不能断言「不限量」（B4）', async () => {
+  const harness = mountSettings(() => baseState({
+    subscription: {
+      ...baseState().subscription,
+      userinfo: { upload: 1024, download: 2048 },
+    },
+  }));
+  try {
+    await harness.view.flush();
+    const text = textOf(harness.view.tree);
+    assert.doesNotMatch(text, /不限量/, '没有 total 字段不能断言不限量');
+    assert.match(text, /未知|unknown/i);
+  } finally { harness.restore(); }
+});
+
+test('筛选无匹配时显示空态提示（B5）', async () => {
+  const harness = mountSettings(() => baseState());
+  try {
+    await harness.view.flush();
+    const search = find(harness.view.tree, (node) => node.type === 'input' && node.props?.type === 'search');
+    assert.ok(search !== null);
+    search.props.onChange({ target: { value: 'no-such-node' } });
+    await harness.view.flush();
+    assert.match(textOf(harness.view.tree), /没有匹配的节点/, '不能只剩一个空白列表');
+  } finally { harness.restore(); }
+});
+
+test('状态/结果有 live region，主输入框有可访问名（B6）', async () => {
+  const harness = mountSettings(() => baseState());
+  try {
+    await harness.view.flush();
+    const live = find(harness.view.tree, (node) => typeof node.props?.['aria-live'] === 'string');
+    assert.ok(live !== null, '状态/结果必须有 aria-live');
+    assert.equal(live.props.role, 'status');
+    const url = find(harness.view.tree, (node) => node.type === 'input' && node.props?.type === 'url');
+    assert.ok(url !== null);
+    assert.ok(typeof url.props['aria-label'] === 'string' && url.props['aria-label'] !== '', '订阅链接输入框要有可访问名');
+    const direct = find(harness.view.tree, (node) => node.type === 'input' && node.props?.['aria-label'] === '直连域名');
+    assert.ok(direct !== null, '直连输入框要有可访问名');
+  } finally { harness.restore(); }
+});
