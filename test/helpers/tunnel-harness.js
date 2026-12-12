@@ -1,0 +1,147 @@
+// 测试脚手架：每个用例在**独立 worker 线程**里启动插件，通过消息驱动 HTTP API。
+//
+// 为什么必须隔离：index.js 的 runtime 是模块级单例，lib/mihomo.js 的 DATA_DIR
+// 在 import 时求值一次。同线程里连起两个实例，第二个会读到第一个的状态 ——
+// 表现为「单独跑通过、一起跑就挂」，且挂得毫无道理。
+//
+// 为什么用 worker 而不是 child_process：子进程的管道 stdio 在受限沙箱里会
+// 被拒绝（spawn EPERM）。worker 有独立的模块图与全局环境，隔离效果足够。
+import { Worker } from 'node:worker_threads';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import os from 'node:os';
+import path from 'node:path';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.dirname(path.dirname(here));
+const entryPath = path.join(here, 'worker-entry.js');
+
+let seq = 0;
+
+export const demoNode = {
+  name: 'demo', type: 'ss', server: '127.0.0.1', port: 8388,
+  cipher: 'aes-128-gcm', password: 'x',
+};
+
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export async function boot({
+  nodes = [demoNode],
+  autoConnect = false,
+  ipv6 = false,
+  mutateState = null,
+  // 假内核模式：subprocess.spawn 被测试桩接住，起一个最小的 mihomo HTTP API。
+  // 这样才走得到 connectInternal 的「已连接」分支 —— 真内核的管道 stdio 在
+  // 受限沙箱里 EPERM，没有它，出口探测这段逻辑永远没有行为级覆盖。
+  fakeCore = false,
+  // 出口网络的行为：ok / fail / hang / slow-ok。只影响三个出口检测域名，
+  // 内核 API 与订阅请求照常走真实 fetch。
+  egress = 'ok',
+  // 假内核的节点延迟测试是否通过：false 模拟「节点本身不可达」。
+  nodeDelay = true,
+  egressDelayMs = 0,
+  // 配置自检（假的 mihomo -t）延迟多久：用来可控地占住 taskQueue，
+  // 不再把行为测试押在真实网络对 8.8.8.8:9 的反应上。
+  slowCheckMs = 0,
+  // 直接写入 state.json 的原始文本（用于构造 BOM / 损坏状态）。
+  rawState = null,
+  // 假代理 dispose 的耗时：用于复现「内核退出清理 vs 新连接」竞态（P3-1）。
+  proxyDisposeDelayMs = 0,
+  // 只延迟 config.yaml 的删除，用于复现 failFromCoreExit 第二个 token 守卫（P3-1）。
+  removeConfigDelayMs = 0,
+  // 延迟 state.json 临时文件的写入，用于复现 replace 写盘 × 热重载窗口（P2）。
+  stateWriteDelayMs = 0,
+} = {}) {
+  seq += 1;
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-w' + seq + '-'));
+  const stateFile = path.join(dir, 'state.json');
+
+  const seed = {
+    version: 1, subscriptionUrl: '', nodes, selected: nodes[0]?.name ?? '', updatedAt: null,
+    format: 'yaml', warnings: [], userinfo: null, hosts: {}, allowInsecure: false,
+    ipv6, directHosts: [], autoConnect,
+  };
+  if (typeof mutateState === 'function') mutateState(seed);
+  await writeFile(stateFile, typeof rawState === 'string' ? rawState : JSON.stringify(seed, null, 2));
+
+  const worker = new Worker(entryPath, {
+    // path.resolve 而不是 join：TUNNEL_ENTRY 既可以是被测入口的相对路径，
+    // 也可以是另一个检出（对照实验）的绝对路径。
+    workerData: {
+      dir,
+      entry: path.resolve(root, process.env.TUNNEL_ENTRY || 'index.js'),
+      fakeCore,
+      egress,
+      nodeDelay,
+      egressDelayMs,
+      slowCheckMs,
+      proxyDisposeDelayMs,
+      removeConfigDelayMs,
+      stateWriteDelayMs,
+    },
+  });
+
+  let nextId = 1;
+  const pending = new Map();
+
+  worker.on('message', (msg) => {
+    if (msg.ready) { pending.get(0)?.resolve(msg); return; }
+    const waiter = pending.get(msg.id);
+    if (!waiter) return;
+    pending.delete(msg.id);
+    if (msg.error) waiter.reject(new Error(msg.error));
+    else waiter.resolve(msg.result);
+  });
+  worker.on('error', (error) => {
+    for (const waiter of pending.values()) waiter.reject(error);
+    pending.clear();
+  });
+
+  const ready = new Promise((resolve, reject) => {
+    pending.set(0, { resolve, reject });
+    setTimeout(() => reject(new Error('worker 启动超时')), 20000).unref?.();
+  });
+  await ready;
+  await delay(250);  // 让 loadState 落定
+
+  const send = (msg, timeoutMs = 40000) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error('worker 无响应: ' + JSON.stringify(msg).slice(0, 80)));
+    }, timeoutMs);
+    pending.set(id, {
+      resolve: (v) => { clearTimeout(timer); resolve(v); },
+      reject: (e) => { clearTimeout(timer); reject(e); },
+    });
+    worker.postMessage({ id, ...msg });
+  });
+
+  const call = (body) => send({ body });
+  /** 走 tools.register 注册的智能体工具（tunnel_connection）。 */
+  const tool = (args) => send({ tool: { args } });
+  /** 同一 tick 内并发发出多个请求，用于制造真实的队列竞态。 */
+  const callBatch = (bodies) => send({ batch: bodies }, 60000);
+  /** 模拟宿主热重载：在同一个模块实例上再跑一遍 apply()。 */
+  const reapply = (afterMs = 0) => send({ reapply: { afterMs } });
+  const state = async () => (await call({ action: 'state' })).state;
+  /** 出口检测域名被请求了几次（用于断言每次连接只探测一次）。 */
+  const egressCalls = async () => (await send({ type: 'egressCalls' })).count;
+  /** 切换出口网络行为：ok / fail / hang / slow-ok / http-502 / fallback。 */
+  const setEgressMode = (mode) => send({ type: 'egressMode', mode });
+  /** 让假内核真实退出（走 handle.done → failFromCoreExit）。 */
+  const crashCore = () => send({ type: 'crashCore' });
+  /** 假内核的 spawn / terminate 次数：守护热重载不丢内核。 */
+  const coreStats = () => send({ type: 'coreStats' });
+  const disk = async () => JSON.parse(await readFile(stateFile, 'utf8'));
+  const wait = (ms) => send({ type: 'sleep', ms }, ms + 10000);
+  // 每轮测试都会 mkdtemp（带两份 1.1MB 占位数据），不清理会留下几十 MB/轮。
+  // terminate 是异步的，等它落定再删目录，避免和 worker 收尾竞争。
+  const kill = () => {
+    worker.terminate()
+      .catch(() => {})
+      .finally(() => { rm(dir, { recursive: true, force: true }).catch(() => {}); });
+  };
+
+  return { call, callBatch, tool, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode, crashCore, coreStats };
+}

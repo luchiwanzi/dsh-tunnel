@@ -1,0 +1,365 @@
+// 在独立 worker 线程里启动插件实例。
+//
+// 用 worker 而不是 child_process：子进程的管道 stdio 在受限沙箱里会被
+// 拒绝（spawn EPERM），而 worker 有自己的模块图与全局环境 —— 对隔离
+// 来说足够，且不会触发那层限制。
+import { parentPort, workerData } from 'node:worker_threads';
+import { Readable } from 'node:stream';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, promises as fsPromises } from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const fakeCore = workerData.fakeCore === true;
+let egressMode = typeof workerData.egress === 'string' ? workerData.egress : 'ok';
+const egressCounter = { value: 0 };
+
+process.env.DSH_TUNNEL_DATA_DIR = workerData.dir;
+
+// 测试注入点：只延迟 config.yaml 的删除，用于把 failFromCoreExit 的
+// removeConfig() 窗口拉长（P3-1 第二守卫的可复现性）。必须先于插件 import
+// 执行，否则 lib/mihomo.js 里的 `rm` 绑定已经取到原函数。
+if (Number(workerData.removeConfigDelayMs) > 0) {
+  const realRm = fsPromises.rm.bind(fsPromises);
+  fsPromises.rm = async (target, options) => {
+    if (String(target).endsWith('config.yaml')) {
+      await new Promise((resolve) => setTimeout(resolve, Number(workerData.removeConfigDelayMs)));
+    }
+    return realRm(target, options);
+  };
+}
+// 测试注入点：拉长 state.json 临时文件的 writeFile，用于复现「replace 写盘
+// 期间热重载 → 旧实例把新实例 stateLoaded 翻真」的窗口（P2）。
+if (Number(workerData.stateWriteDelayMs) > 0) {
+  const realWriteFile = fsPromises.writeFile.bind(fsPromises);
+  fsPromises.writeFile = async (target, data, options) => {
+    if (String(target).endsWith('.tmp')) {
+      await new Promise((resolve) => setTimeout(resolve, Number(workerData.stateWriteDelayMs)));
+    }
+    return realWriteFile(target, data, options);
+  };
+}
+
+if (fakeCore) {
+  // 规则数据库：`DSH_TUNNEL_GEODATA_DIR` 是「运维自备」目录，只校验尺寸、
+  // 不做 pin。测试用两份 1.1 MB 的占位文件即可让 ensureGeodata 直接通过，
+  // 不用联网，也不依赖本机 ~/.dsh/tunnel。
+  const dummy = Buffer.alloc(1_100_000, 0);
+  mkdirSync(workerData.dir, { recursive: true });
+  writeFileSync(path.join(workerData.dir, 'GeoSite.dat'), dummy);
+  writeFileSync(path.join(workerData.dir, 'GeoIP.dat'), dummy);
+  process.env.DSH_TUNNEL_GEODATA_DIR = workerData.dir;
+
+  // 插件通过 process.argv[1] 的上级目录找 @deepseek-ai/dsh-http-proxy（DSH
+  // 宿主里它由宿主提供）。测试环境没有这个包，在**临时目录**里生成本地替身：
+  // 不能把替身放进仓库的 test/fixtures/node_modules —— .gitignore 的
+  // `node_modules/` 会把它吞掉，提交后 CI 上找不到。
+  const proxyRoot = mkdtempSync(path.join(os.tmpdir(), 'tunnel-proxy-'));
+  const stubDir = path.join(proxyRoot, 'node_modules', '@deepseek-ai', 'dsh-http-proxy', 'lib');
+  mkdirSync(stubDir, { recursive: true });
+  // proxy dispose 的延迟是测试注入点：failFromCoreExit 在 await dispose 处让出
+  // 事件循环，只有把这段拉长，才能稳定复现「内核退出清理 vs 新连接」的竞态。
+  const proxyDisposeDelayMs = Number(workerData.proxyDisposeDelayMs) || 0;
+  writeFileSync(
+    path.join(stubDir, 'index.js'),
+    '// 由 test/helpers/worker-entry.js 运行时生成的替身：出口网络由 fetch 桩接管。\n'
+      + 'export function installProxyFromEnvironment() {\n'
+      + '  return async function dispose() {'
+      + (proxyDisposeDelayMs > 0 ? `\n    await new Promise((resolve) => setTimeout(resolve, ${proxyDisposeDelayMs}));` : '')
+      + '\n  };\n'
+      + '}\n',
+  );
+  mkdirSync(path.join(proxyRoot, 'host'), { recursive: true });
+  process.argv[1] = path.join(proxyRoot, 'host', 'entry.js');
+}
+
+// 出口检测的假网络：只拦截三个出口检测域名，内核 API（127.0.0.1）与订阅
+// 请求仍走真实 fetch。这样 connectInternal 的其它步骤保持真实行为。
+const realFetch = globalThis.fetch.bind(globalThis);
+const EGRESS_HOSTS = ['ifconfig.me', 'api.ipify.org', 'ipinfo.io'];
+const abortError = () => {
+  const error = new Error('The operation was aborted');
+  error.name = 'AbortError';
+  return error;
+};
+/** 让桩真的响应 init.signal：AbortSignal.timeout 到期时 fetch 必须 reject。 */
+function withAbort(promise, signal) {
+  if (signal === undefined || signal === null) return promise;
+  if (signal.aborted === true) return Promise.reject(abortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
+    );
+  });
+}
+globalThis.fetch = (input, init) => {
+  const url = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : String(input));
+  if (EGRESS_HOSTS.some((host) => url.includes(host))) {
+    egressCounter.value += 1;
+    const signal = init?.signal;
+    const respond = () => new Response(JSON.stringify({ ip: '198.51.100.9' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+    const httpError = (status) => new Response(`egress http ${status}`, { status });
+    if (egressMode === 'fail') return withAbort(Promise.reject(new TypeError('fetch failed: connect ECONNREFUSED 203.0.113.1:443')), signal);
+    if (egressMode === 'hang') return withAbort(new Promise(() => {}), signal);
+    // 全部检测服务都 HTTP 5xx：覆盖 runEgressCheck 的 !response.ok 分支。
+    if (egressMode === 'http-502') return withAbort(Promise.resolve(httpError(502)), signal);
+    // 第一个服务失败、第二个成功：覆盖「三个服务依次回落」分支。
+    if (egressMode === 'fallback') {
+      return withAbort(Promise.resolve(url.includes('ifconfig.me') ? httpError(502) : respond()), signal);
+    }
+    if (egressMode === 'slow-ok') {
+      return withAbort(new Promise((resolve) => setTimeout(() => resolve(respond()), Number(workerData.egressDelayMs) || 1200)), signal);
+    }
+    return withAbort(Promise.resolve(respond()), signal);
+  }
+  return realFetch(input, init);
+};
+
+let apiHandler = null;
+// host 注册的工具定义留着：不然「工具路径」这段代码永远没有执行覆盖，
+// dispatch 里同一件事写错会被测试抓住，工具里写错却不会。
+let toolDefinition = null;
+
+/** 假内核的 HTTP API：只回答 connectInternal 这一步真正要读的几项。 */
+function startFakeCoreApi(configPath) {
+  let text = '';
+  try {
+    text = readFileSync(configPath, 'utf8');
+  } catch {
+    text = '';
+  }
+  const port = Number((/external-controller:\s*127\.0\.0\.1:(\d+)/.exec(text) || [])[1] || 0);
+  const secret = ((/(?:^|\n)secret:\s*"?([^"\n]+)"?/.exec(text) || [])[1] || '').trim();
+
+  const server = http.createServer((req, res) => {
+    const send = (status, payload) => {
+      const body = payload === undefined ? '' : JSON.stringify(payload);
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(body);
+    };
+    const auth = String(req.headers.authorization || '');
+    if (secret !== '' && auth !== `Bearer ${secret}`) {
+      send(401, { message: 'unauthorized' });
+      return;
+    }
+    const url = new URL(req.url, 'http://127.0.0.1');
+    // 内核自己发起的节点延迟测试：/proxies/<node>/delay
+    if (url.pathname.endsWith('/delay')) {
+      if (workerData.nodeDelay === false) {
+        send(504, { message: 'Timeout' });
+        return;
+      }
+      send(200, { delay: 12 });
+      return;
+    }
+    if (url.pathname.startsWith('/proxies/')) {
+      if (req.method === 'PUT') {
+        send(204, undefined);
+        return;
+      }
+      // waitForGroup 只要求 all 是数组；selectOnCore 只是 PUT 一个名字。
+      send(200, { name: 'PROXY', type: 'Selector', now: 'node-1', all: ['node-1'] });
+      return;
+    }
+    if (url.pathname === '/version') {
+      send(200, { version: workerData.coreVersion || 'v1.19.33-fake', meta: true });
+      return;
+    }
+    send(200, {});
+  });
+  server.on('error', () => {});
+  server.listen(port, '127.0.0.1');
+  return server;
+}
+
+/** 配置自检（mihomo -t）：给一份「通过」的结论；slowCheckMs 用来占住队列。 */
+function fakeCheckHandle() {
+  const slowMs = Number(workerData.slowCheckMs) || 0;
+  const done = slowMs > 0
+    ? new Promise((resolve) => setTimeout(() => resolve({ exitCode: 0 }), slowMs))
+    : Promise.resolve({ exitCode: 0 });
+  return {
+    collected: {
+      stdout: { readFrom: () => ({ text: 'configuration file test is successful' }) },
+      stderr: { readFrom: () => ({ text: '' }) },
+    },
+    done,
+    terminate() {},
+    waitForExit() { return Promise.resolve(); },
+  };
+}
+
+// 假内核的统计与崩溃入口：内核退出路径（failFromCoreExit）必须能被测试触发。
+const coreStats = { spawns: 0, terminations: 0 };
+let activeFakeCore = null;
+
+/** 真正的内核进程替身：起 API server；done 默认永不落定，崩溃时可显式结束。 */
+function fakeCoreHandle() {
+  const server = startFakeCoreApi(path.join(workerData.dir, 'config.yaml'));
+  coreStats.spawns += 1;
+  let logText = '';
+  let resolveDone = null;
+  const done = new Promise((resolve) => { resolveDone = resolve; });
+  const state = {
+    crashed: false,
+    crash() {
+      if (state.crashed) return;
+      state.crashed = true;
+      logText = 'level=error msg="fake core exited for test"';
+      resolveDone({ exitCode: 1, signal: null });
+    },
+  };
+  activeFakeCore = state;
+  const handle = {
+    done,
+    collected: {
+      stdout: { readFrom: () => ({ text: logText }) },
+      stderr: { readFrom: () => ({ text: '' }) },
+    },
+    terminate() {
+      coreStats.terminations += 1;
+      try {
+        server.closeAllConnections?.();
+        server.close();
+      } catch {
+        // 已关闭。
+      }
+    },
+    waitForExit() { return Promise.resolve(); },
+  };
+  return handle;
+}
+
+const ctx = {
+  logger: { info: () => {}, warn: () => {}, error: () => {} },
+  effect(fn) { const d = fn(); return () => { if (typeof d === 'function') d(); }; },
+  webServer: { register({ handler }) { apiHandler = handler; return () => {}; } },
+  tools: { register(tool) { toolDefinition = tool; return () => {}; } },
+  connection: { requestRejection: () => undefined },
+  subprocess: {
+    spawn(options = {}) {
+      if (!fakeCore) throw new Error('测试桩不应启动内核');
+      const argv = Array.isArray(options.argv) ? options.argv : [];
+      return argv.includes('-t') ? fakeCheckHandle() : fakeCoreHandle();
+    },
+  },
+};
+
+const mod = await import(pathToFileURL(path.resolve(workerData.entry)).href);
+// 宿主热重载时会在这个模块实例上再跑一遍 apply()：模块级 state/runtime 被重置，
+// loadState 重新从磁盘读。测试需要一个能重现那一刻的入口（见 reapply）。
+function activate() {
+  if (fakeCore) {
+    // 自定义内核路径只要「文件存在」即可（ensureCore 对自定义路径跳过 pin）。
+    const corePath = path.join(workerData.dir, 'fake-core.bin');
+    writeFileSync(corePath, '');
+    mod.apply(ctx, { corePath });
+    return;
+  }
+  mod.apply(ctx, { corePath: 'C:/nonexistent/mihomo.exe' });
+}
+activate();
+
+function call(body) {
+  return new Promise((resolve) => {
+    const payload = Buffer.from(JSON.stringify(body));
+    const req = Readable.from([payload]);
+    req.method = 'POST';
+    req.headers = { 'content-type': 'application/json', 'content-length': String(payload.length) };
+    const res = {
+      statusCode: 200, headersSent: false, setHeader() {},
+      end(text) { this.headersSent = true; resolve(JSON.parse(text)); },
+    };
+    apiHandler(req, res);
+  });
+}
+
+parentPort.on('message', async (msg) => {
+  // 同一 tick 内并发发出多个请求。
+  //
+  // 为什么要专门留这个入口：每条 message 是独立事件，微任务队列会在两条之间
+  // 排空 —— 分别 post 两次「连接」时，第一条往往已经在第二条被处理前跑完了，
+  // 根本构不成并发，测不出队列竞态。
+  if (msg.batch) {
+    try {
+      const results = await Promise.all(
+        msg.batch.map((body) => {
+          // 批里可以夹一个「重载」项：sync 立即重载（抢在本轮微任务之前），
+          // afterMs 延迟重载（让排队的写盘任务先入队、再换实例）。
+          if (body && typeof body.reapply === 'object') {
+            const after = Number.isFinite(body.reapply.afterMs) ? body.reapply.afterMs : 0;
+            if (after > 0) return new Promise((resolve) => setTimeout(() => { activate(); resolve({ ok: true }); }, after));
+            activate();
+            return Promise.resolve({ ok: true });
+          }
+          return call(body);
+        }),
+      );
+      parentPort.postMessage({ id: msg.id, result: results });
+    } catch (error) {
+      parentPort.postMessage({ id: msg.id, error: String(error?.message ?? error) });
+    }
+    return;
+  }
+  if (msg.reapply) {
+    // 单独一次重载：等价于宿主在运行时重跑 apply()。
+    if (Number.isFinite(msg.reapply.afterMs) && msg.reapply.afterMs > 0) {
+      await new Promise((r) => setTimeout(r, msg.reapply.afterMs));
+    }
+    activate();
+    parentPort.postMessage({ id: msg.id, result: { ok: true } });
+    return;
+  }
+  // 直接执行 host 注册的智能体工具，走 tools.register 的那条真实代码路径。
+  if (msg.tool) {
+    try {
+      const result = await toolDefinition.execute(msg.tool.args, { signal: { throwIfAborted() {} } });
+      parentPort.postMessage({ id: msg.id, result });
+    } catch (error) {
+      parentPort.postMessage({ id: msg.id, error: String(error?.message ?? error) });
+    }
+    return;
+  }
+  if (msg.type === 'egressCalls') {
+    parentPort.postMessage({ id: msg.id, result: { count: egressCounter.value } });
+    return;
+  }
+  if (msg.type === 'egressMode') {
+    egressMode = typeof msg.mode === 'string' ? msg.mode : egressMode;
+    parentPort.postMessage({ id: msg.id, result: { mode: egressMode } });
+    return;
+  }
+  // 让假内核「真的退出」：覆盖 handle.done → failFromCoreExit 的崩溃路径。
+  if (msg.type === 'crashCore') {
+    if (activeFakeCore === null) {
+      parentPort.postMessage({ id: msg.id, error: '当前没有运行中的假内核' });
+      return;
+    }
+    activeFakeCore.crash();
+    parentPort.postMessage({ id: msg.id, result: { ok: true } });
+    return;
+  }
+  if (msg.type === 'coreStats') {
+    parentPort.postMessage({ id: msg.id, result: { ...coreStats } });
+    return;
+  }
+  if (msg.type === 'sleep') {
+    await new Promise((r) => setTimeout(r, msg.ms));
+    parentPort.postMessage({ id: msg.id, result: { ok: true } });
+    return;
+  }
+  try {
+    const result = await call(msg.body);
+    parentPort.postMessage({ id: msg.id, result });
+  } catch (error) {
+    parentPort.postMessage({ id: msg.id, error: String(error?.message ?? error) });
+  }
+});
+parentPort.postMessage({ id: 0, ready: true });
