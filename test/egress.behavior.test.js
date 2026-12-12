@@ -190,6 +190,7 @@ test('手动「测试出口」与后台探测共用同一份 egress 状态', asy
     assert.equal(failed.ok, false);
     assert.match(failed.error.message, /出口测试失败/);
     assert.equal((await t.state()).egress.status, 'failed');
+    assert.equal((await t.state()).exitIp, null, '手动测试失败必须清掉旧出口 IP（C2）');
 
     await t.setEgressMode('ok');
     const ok = await t.call({ action: 'test' });
@@ -355,4 +356,24 @@ test('选节点写盘失败时，旧节点的出口结论也必须先作废（D3
   } finally {
     t.kill();
   }
+});
+
+
+test('手动测试失败后，迟到的后台成功不能把结论翻回 ok（C3）', async () => {
+  // testEgress 进入时必须递增 egressEpoch：否则它失败后，连接时启动、仍挂着的
+  // 后台探测晚一点成功，会把 egress 从 failed 翻回 ok（变异删掉 ++ 可复现）。
+  const t = await boot({ fakeCore: true, egress: 'slow-ok', egressDelayMs: 900 });
+  try {
+    await t.call({ action: 'connect' });
+    await t.wait(80); // 后台探测仍在飞
+    await t.setEgressMode('fail');
+    const failed = await t.call({ action: 'test' });
+    assert.equal(failed.ok, false);
+    assert.equal((await t.state()).egress.status, 'failed');
+
+    await t.wait(1200); // 旧的后台 slow-ok 此时落定
+    const after = await t.state();
+    assert.equal(after.egress.status, 'failed', '迟到的后台 ok 不能覆盖手动测试结论');
+    assert.equal(after.exitIp, null);
+  } finally { t.kill(); }
 });

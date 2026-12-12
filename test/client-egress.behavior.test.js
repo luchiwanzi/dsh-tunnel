@@ -444,3 +444,27 @@ test('用户取消连接后不出现红色「操作失败」（P2）', async () 
     harness.restore();
   }
 });
+
+
+test('删除订阅后 autoConnect 仍为 true 时，开关必须还能关掉（C5）', async () => {
+  // 上一轮 A4 为了防「无节点空承诺」把 nodeCount=0 一律禁用；但删订阅会保留
+  // autoConnect=true，于是开关变成「勾着且点不动」的死开关。只应在「关着且
+  // 无节点」时禁用，已勾上的必须允许关掉。
+  const harness = mountSettings((body) => {
+    const subscription = { ...baseState().subscription, nodeCount: 0, autoConnect: body.action !== 'setAutoConnect' };
+    return baseState({ nodes: [], subscription });
+  });
+  try {
+    await harness.view.flush();
+    const checkbox = find(harness.view.tree, (node) => node.type === 'input' && node.props['aria-label'] === '自动连接');
+    assert.ok(checkbox !== null);
+    assert.equal(checkbox.props.checked, true, '前提：开关当前是勾上的');
+    assert.equal(checkbox.props.disabled, false, '无节点但已勾上时必须还能关掉');
+    checkbox.props.onChange({ target: { checked: false } });
+    await harness.view.flush();
+    assert.ok(harness.actions().includes('setAutoConnect'), '点击必须真的发出 setAutoConnect');
+    assert.equal(harness.requests.find((item) => item.action === 'setAutoConnect')?.autoConnect, false);
+  } finally {
+    harness.restore();
+  }
+});

@@ -611,3 +611,47 @@ test('state.json 损坏时先备份原文件，再报错（D4：可恢复证据�
   } finally { t.kill(); }
 });
 
+
+
+test('已连接时不允许改「允许不安全节点」/直连名单（A1）', async () => {
+  // 这两个开关会改变 activeNodes()/config.yaml，但已连接的内核不会重建。
+  // 以前不拦：关掉 allowInsecure 会把 state.selected 改成另一个节点，内核仍在
+  // 跑旧节点，exitIp 还是旧结论 —— 状态页与智能体都报出错误事实。
+  const bad = { name: 'bad-node', type: 'ss', server: '127.0.0.1', port: 8389, cipher: 'aes-128-gcm', password: 'x', insecure: true };
+  const t = await boot({
+    nodes: [demoNode, bad],
+    fakeCore: true,
+    egress: 'ok',
+    mutateState: (seed) => { seed.allowInsecure = true; seed.selected = 'bad-node'; },
+  });
+  try {
+    const conn = await t.call({ action: 'connect' });
+    assert.equal(conn.ok, true, JSON.stringify(conn));
+    await t.wait(600);
+    const before = await t.state();
+    assert.equal(before.selected, 'bad-node');
+    assert.equal(before.connected, true);
+    assert.equal(before.exitIp, '198.51.100.9');
+    const statsBefore = await t.coreStats();
+
+    const allow = await t.call({ action: 'setAllowInsecure', allowInsecure: false });
+    assert.equal(allow.ok, false, '已连接时必须拒绝');
+    assert.match(allow.error?.message ?? '', /断开/);
+    const direct = await t.call({ action: 'setDirectHosts', directHosts: ['example.com'] });
+    assert.equal(direct.ok, false, '已连接时必须拒绝');
+    assert.match(direct.error?.message ?? '', /断开/);
+
+    const after = await t.state();
+    assert.equal(after.selected, 'bad-node', 'selected 不能被改');
+    assert.equal(after.subscription.allowInsecure, true);
+    assert.deepEqual(after.directHosts, []);
+    assert.equal(after.exitIp, '198.51.100.9', '出口 IP 不能留下错配结论');
+    assert.deepEqual(await t.coreStats(), statsBefore, '内核不能重建/终止');
+
+    const disc = await t.call({ action: 'disconnect' });
+    assert.equal(disc.ok, true);
+    const allowAfter = await t.call({ action: 'setAllowInsecure', allowInsecure: false });
+    assert.equal(allowAfter.ok, true, '断开后应允许修改');
+    assert.equal((await t.state()).selected, 'demo', '关闭后应回退到可用节点');
+  } finally { t.kill(); }
+});

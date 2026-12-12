@@ -878,7 +878,12 @@ async function dispatch(action, message) {
     return { ...result, state: publicState() };
   }
   if (action === 'setDirectHosts') {
+    // 直连名单会写进 config.yaml；已连接时内核仍按旧配置跑，只改内存会让
+    // 状态页的名单与内核实际分流不一致。与 setIpv6 一样要求先断开。
+    if (runtime.connected) throw new Error('请先断开连接，再修改直连名单');
     await enqueue(async () => {
+      // 入队前的检查可能已经过期：排队期间 connect 可能连上了。
+      if (runtime.connected) throw new Error('请先断开连接，再修改直连名单');
       const previous = Array.isArray(state.directHosts) ? state.directHosts : [];
       const next = sanitizeDirectHosts(message.directHosts);
       if (next.join('\n') !== previous.join('\n')) {
@@ -889,7 +894,11 @@ async function dispatch(action, message) {
     return { state: publicState() };
   }
   if (action === 'setAllowInsecure') {
+    // 同一理由：这个开关决定 activeNodes()，已连接时改它会把 state.selected
+    // 回退到「内核并未切换到的节点」，出口 IP 还是旧节点的结论（A1）。
+    if (runtime.connected) throw new Error('请先断开连接，再修改「允许不安全节点」');
     await enqueue(async () => {
+      if (runtime.connected) throw new Error('请先断开连接，再修改「允许不安全节点」');
       const next = message.allowInsecure === true;
       if (next !== state.allowInsecure) {
         state.allowInsecure = next;
@@ -1925,6 +1934,9 @@ async function testEgress() {
   const current = runtime.connected === true && epoch === runtime.egressEpoch;
   if (!result.ok) {
     if (current) {
+      // 手动测试失败后，本连接此前的出口 IP 结论就不再成立；不清掉会同时
+      // 显示「出口异常」和旧的出口 IP（外部核对项 C2）。
+      runtime.exitIp = null;
       // 手动测试与后台探测共用同一套诊断：一次网络抖动不该把「检测服务被拦 /
       // IPv6 未启用」这种可执行结论替换成裸 `fetch failed`，而且之后不会再
       // 有探测来纠正它（egressChecking 只在连接建立时触发一次）。

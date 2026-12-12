@@ -879,10 +879,10 @@ window.__ModuleLoader__.load({
               h('input', {
                 type: 'checkbox',
                 checked: snapshot.subscription.autoConnect === true,
-                // 没有可用节点时后端 scheduleAutoConnect 会直接跳过；允许多勾会让
-                // 「下次打开 DSH 会自动连接」变成一句做不到的承诺。用 nodeCount
-                // （activeNodes）而不是 nodes.length：全被安全策略隐藏时也不可用。
-                disabled: working || (snapshot.subscription.nodeCount ?? 0) === 0,
+                // 没有可用节点时后端 scheduleAutoConnect 会直接跳过；但已经勾上
+                // 的用户必须还能关掉（否则删订阅后 autoConnect=true 会变成
+                // 勾着且点不动的死开关）。只有「关着且无节点」才禁用。
+                disabled: working || ((snapshot.subscription.nodeCount ?? 0) === 0 && snapshot.subscription.autoConnect !== true),
                 onChange: (event) => toggleAutoConnect(event.target.checked),
                 'aria-label': t('autoConnect'),
               }),
