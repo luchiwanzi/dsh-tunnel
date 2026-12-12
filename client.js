@@ -68,10 +68,7 @@ window.__ModuleLoader__.load({
       testing: 'Testing…',
       noNodes: 'No nodes yet',
       noNodesHint: 'Add a subscription above. The first connection downloads the mihomo core (about 22 MB).',
-      selectedNode: 'Selected',
       selectNode: 'Select',
-      exitTitle: 'Egress check',
-      exitHint: 'Fetches a public IP echo through the selected node.',
       testExit: 'Test exit',
       testingExit: 'Testing…',
       exitIp: 'Exit IP',
@@ -85,7 +82,6 @@ window.__ModuleLoader__.load({
       scopeBody: 'Only the current Harness process: model requests, web_search / web_fetch, MCP, and subprocesses started afterwards. No system proxy, no TUN, no OS network changes.',
       securityNote: 'Subscription and node credentials are stored in your user data directory (~/.dsh/tunnel).',
       firstRunNote: 'First connection downloads a pinned mihomo core (about 22 MB) from GitHub. Later connections reuse it.',
-      noCore: 'Core not downloaded yet.',
       coreVerifyFailed: 'The mihomo core failed its integrity check. Delete it and reconnect to re-download.',
       coreUnverified: 'Using a custom core from corePath / DSH_TUNNEL_CORE_PATH. Its bytes are not verified by the plugin — you are responsible for that binary.',
       coreVerifiedNote: 'Core integrity verified (SHA256 pin).',
@@ -93,13 +89,15 @@ window.__ModuleLoader__.load({
       noticeTitle: 'Done',
       dismiss: 'Dismiss',
       loading: 'Reading tunnel state…',
+      filterEmpty: 'No matching nodes.',
+      subscriptionUrlLabel: 'Subscription URL',
+      directHostLabel: 'Direct-connection host',
       retry: 'Retry',
       clearNeedsDisconnect: 'Disconnect before removing the subscription.',
       updateNeedsDisconnect: 'Disconnect before updating the subscription.',
       startHint: 'Add a subscription, then connect.',
       directHint: 'Traffic currently goes direct.',
       proxyHint: 'Local mixed proxy is active.',
-      group: 'Group',
       firstStep: 'Paste a subscription',
       secondStep: 'Choose a node',
       thirdStep: 'Connect and test the exit IP',
@@ -191,10 +189,7 @@ window.__ModuleLoader__.load({
       testing: '测速中…',
       noNodes: '还没有节点',
       noNodesHint: '先在上方添加订阅。首次连接会下载约 22 MB 的 mihomo 内核。',
-      selectedNode: '已选择',
       selectNode: '选择',
-      exitTitle: '出口检测',
-      exitHint: '通过当前节点请求公网 IP 回显服务。',
       testExit: '测试出口',
       testingExit: '测试中…',
       exitIp: '出口 IP',
@@ -208,18 +203,19 @@ window.__ModuleLoader__.load({
       scopeBody: '仅影响当前 Harness 进程：模型请求、web_search / web_fetch、MCP，以及之后启动的子进程。不设置系统代理，不创建 TUN，不修改操作系统网络。',
       securityNote: '订阅和节点凭据保存在用户数据目录（~/.dsh/tunnel）。',
       firstRunNote: '首次连接会从 GitHub 下载固定版本的 mihomo 内核（约 22 MB），后续连接直接复用。',
-      noCore: '尚未下载内核。',
       errorTitle: '操作失败',
       noticeTitle: '完成',
       dismiss: '关闭',
       loading: '正在读取隧道状态…',
+      filterEmpty: '没有匹配的节点。',
+      subscriptionUrlLabel: '订阅链接',
+      directHostLabel: '直连域名',
       retry: '重试',
       clearNeedsDisconnect: '请先断开连接，再删除订阅。',
       updateNeedsDisconnect: '请先断开连接，再更新订阅。',
       startHint: '添加订阅后即可连接。',
       directHint: '当前为直连。',
       proxyHint: '本地混合代理已生效。',
-      group: '代理组',
       firstStep: '粘贴订阅',
       secondStep: '选择节点',
       thirdStep: '连接并测试出口 IP',
@@ -444,6 +440,14 @@ window.__ModuleLoader__.load({
       const [inputMode, setInputMode] = useState('url');
       const [yamlDraft, setYamlDraft] = useState('');
       const [busy, setBusy] = useState('');
+      // busy 只存 label 不够：两次同名 connect 无法区分，旧回包会把新请求的
+      // busy 清掉（取消后立刻重连就是这个场景，B1）。每次操作再带一个自增 token。
+      const [busyTicket] = useState(() => ({ current: 0 }));
+      // 首次加载错误与操作错误分开：前者在拿到任意快照后必须清掉，
+      // 否则页面已正常、顶部还挂着「操作失败」（B2）。
+      const [loadingError, setLoadingError] = useState('');
+      // 完成提示要记录来源：连接成功/断开提示必须随后端状态变化失效（B2）。
+      const [noticeMeta] = useState(() => ({ kind: '' }));
       const [error, setError] = useState('');
       const [notice, setNotice] = useState('');
       const [filter, setFilter] = useState('');
@@ -477,7 +481,7 @@ window.__ModuleLoader__.load({
             setUrlDraft('');
           })
           .catch((reason) => {
-            if (alive) setError(reason.message);
+            if (alive) setLoadingError(reason.message);
           });
         return () => {
           alive = false;
@@ -492,6 +496,16 @@ window.__ModuleLoader__.load({
       const egress = snapshot?.egress || {};
       const egressFailed = connected && egress.status === 'failed';
       const egressChecking = connected && egress.status === 'checking';
+      useEffect(() => {
+        if (snapshot === null) return;
+        // 后端自己变化（agent、崩溃、自动连接）时，旧的「完成」提示可能和
+        // 当前状态相反：绿色「已连接」不能挂在「需要处理」旁边（B2）。
+        if ((noticeMeta.kind === 'connected' && snapshot.connected !== true) || (noticeMeta.kind === 'disconnected' && snapshot.connected === true) || snapshot.phase === 'error') {
+          noticeMeta.kind = '';
+          setNotice('');
+        }
+      }, [snapshot?.phase, snapshot?.connected]);
+
       useEffect(() => {
         // 连接/探测恢复后清空关闭状态：下一次失败即使文案相同也要重新出现。
         if (!egressFailed) setDismissedEgress('');
@@ -509,7 +523,7 @@ window.__ModuleLoader__.load({
         const intervalMs = fast ? 700 : 2000;
         const timer = setInterval(() => {
           request('state')
-            .then((data) => setSnapshot(data.state))
+            .then((data) => { setSnapshot(data.state); setLoadingError(''); })
             .catch(() => {});
         }, intervalMs);
         return () => clearInterval(timer);
@@ -568,10 +582,16 @@ window.__ModuleLoader__.load({
         return nodes.filter((node) => node.name.toLowerCase().includes(query) || node.type.toLowerCase().includes(query));
       }, [nodes, filter]);
 
+      function showNotice(text, kind = '') {
+        noticeMeta.kind = text === '' ? '' : kind;
+        setNotice(text);
+      }
+
       async function perform(label, operation) {
+        const ticket = ++busyTicket.current;
         setBusy(label);
         setError('');
-        setNotice('');
+        showNotice('');
         try {
           const data = await operation();
           if (data?.state) setSnapshot(data.state);
@@ -585,9 +605,9 @@ window.__ModuleLoader__.load({
           }
           return null;
         } finally {
-          // 只在 busy 仍等于自己时清：并发操作会各自 setBusy，后发先至的
-          // 一个若无条件 setBusy('') 会把另一个还在进行的操作也标成空闲。
-          setBusy((current) => (current === label ? '' : current));
+          // 只有「发起它的那次操作仍是最后一次操作」才清 busy：同名 connect
+          // 的旧回包不能把新 connect 的按钮状态清掉。
+          setBusy((current) => (busyTicket.current === ticket && current === label ? '' : current));
         }
       }
 
@@ -603,7 +623,7 @@ window.__ModuleLoader__.load({
         const data = await perform('subscribe', () => request('subscribe', { url: urlDraft.trim() }));
         if (data) {
           setUrlDraft('');
-          setNotice(`${t('subscriptionSaved')} ${data.state.subscription.nodeCount} ${t('nodes')}`);
+          showNotice(`${t('subscriptionSaved')} ${data.state.subscription.nodeCount} ${t('nodes')}`);
         }
       }
 
@@ -615,14 +635,14 @@ window.__ModuleLoader__.load({
           setYamlDraft('');
           setUrlDraft('');
           setDelays({});
-          setNotice(`${t('configImported')} ${data.state.subscription.nodeCount} ${t('nodes')}`);
+          showNotice(`${t('configImported')} ${data.state.subscription.nodeCount} ${t('nodes')}`);
         }
       }
 
       async function connect() {
         const data = await perform('connect', () => request('connect'));
         if (!data) return;
-        setNotice(t('connectedNotice'));
+        showNotice(t('connectedNotice'), 'connected');
         // 出口检测由后端在 connect 成功后的 startEgressProbe() 负责：前端不能再
         // 额外 request('test')。两次检测会互相作废（testEgress 一进来就递增
         // egressEpoch），外网请求翻倍（全失败时 6 次请求、最坏 60s），而且前端
@@ -632,24 +652,24 @@ window.__ModuleLoader__.load({
 
       async function disconnect() {
         const data = await perform('disconnect', () => request('disconnect'));
-        if (data) setNotice(t('disconnectedNotice'));
+        if (data) showNotice(t('disconnectedNotice'), 'disconnected');
       }
 
       async function selectNode(node) {
         const data = await perform(`select:${node.name}`, () => request('select', { name: node.name }));
-        if (data) setNotice(`${t('nodeSelected')} ${node.name}`);
+        if (data) showNotice(`${t('nodeSelected')} ${node.name}`);
       }
 
       async function testExit() {
         const data = await perform('test', () => request('test'));
-        if (data) setNotice(`${t('exitResult')} ${data.ip}`);
+        if (data) showNotice(`${t('exitResult')} ${data.ip}`);
       }
 
       async function latencyAll() {
         const data = await perform('latency:all', () => request('latency'));
         if (data) {
           setDelays((current) => ({ ...current, ...data.results }));
-          setNotice(t('latencyDone'));
+          showNotice(t('latencyDone'));
         }
       }
 
@@ -669,7 +689,7 @@ window.__ModuleLoader__.load({
           setUrlDraft('');
           setYamlDraft('');
           setDelays({});
-          setNotice(t('subscriptionCleared'));
+          showNotice(t('subscriptionCleared'));
         }
       }
 
@@ -709,7 +729,7 @@ window.__ModuleLoader__.load({
           return;
         }
         setDirectDraft('');
-        setNotice(t('directSaved'));
+        showNotice(t('directSaved'));
       }
 
       async function removeDirectHost(entry) {
@@ -721,7 +741,7 @@ window.__ModuleLoader__.load({
         const data = await perform('direct', () =>
           request('setDirectHosts', { directHosts: current.filter((item) => item !== entry) }),
         );
-        if (data) setNotice(t('directSaved'));
+        if (data) showNotice(t('directSaved'));
       }
 
       async function toggleIpv6(next) {
@@ -730,12 +750,12 @@ window.__ModuleLoader__.load({
           return;
         }
         const data = await perform('ipv6', () => request('setIpv6', { ipv6: next }));
-        if (data) setNotice(next ? t('ipv6On') : t('ipv6Off'));
+        if (data) showNotice(next ? t('ipv6On') : t('ipv6Off'));
       }
 
       async function toggleAutoConnect(next) {
         const data = await perform('autoConnect', () => request('setAutoConnect', { autoConnect: next }));
-        if (data) setNotice(next ? t('autoConnectOn') : t('autoConnectOff'));
+        if (data) showNotice(next ? t('autoConnectOn') : t('autoConnectOff'));
       }
 
       async function toggleAllowInsecure(next) {
@@ -744,7 +764,7 @@ window.__ModuleLoader__.load({
           return;
         }
         const data = await perform('setAllowInsecure', () => request('setAllowInsecure', { allowInsecure: next }));
-        if (data) setNotice(next ? t('allowInsecureOn') : t('allowInsecureOff'));
+        if (data) showNotice(next ? t('allowInsecureOn') : t('allowInsecureOff'));
       }
 
       function delayClass(value) {
@@ -779,8 +799,8 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'dshtunnel-loading' },
-            h('span', null, error || t('loading')),
-            error
+            h('span', null, error || loadingError || t('loading')),
+            (error || loadingError)
               ? h('button', { type: 'button', className: 'dshtunnel-btn', onClick: reloadSnapshot }, t('retry'))
               : null,
           ),
@@ -788,12 +808,17 @@ window.__ModuleLoader__.load({
       }
 
       const userinfo = snapshot.subscription.userinfo;
-      const traffic =
-        userinfo && Number.isFinite(userinfo.total) && userinfo.total > 0
-          ? `${formatBytes((userinfo.upload || 0) + (userinfo.download || 0))} / ${formatBytes(userinfo.total)}`
-          : userinfo
-            ? `${formatBytes((userinfo.upload || 0) + (userinfo.download || 0))} / ${t('unlimited')}`
-            : t('unknown');
+      const used = userinfo ? formatBytes((userinfo.upload || 0) + (userinfo.download || 0)) : null;
+      // 只有服务端明确给了 total（含 0=不限量）才能断言配额；少一个字段就说
+      // 「不限量」等于替服务端做计费承诺（B4）。
+      const hasTotal = userinfo !== null && userinfo !== undefined && Object.prototype.hasOwnProperty.call(userinfo, 'total');
+      const traffic = userinfo
+        ? hasTotal
+          ? Number.isFinite(userinfo.total) && userinfo.total > 0
+            ? `${used} / ${formatBytes(userinfo.total)}`
+            : `${used} / ${t('unlimited')}`
+          : `${used} / ${t('unknown')}`
+        : t('unknown');
 
       return shell([
         h(
@@ -816,7 +841,7 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'dshtunnel-hero-copy' },
             h('div', { className: 'dshtunnel-eyebrow' }, t('connection')),
-            h('div', { className: 'dshtunnel-hero-line' }, h('span', { className: `dshtunnel-orb ${tone}` }), status),
+            h('div', { className: 'dshtunnel-hero-line', role: 'status', 'aria-live': 'polite' }, h('span', { className: `dshtunnel-orb ${tone}` }), status),
             h(
               'p',
               { className: 'dshtunnel-muted' },
@@ -902,7 +927,7 @@ window.__ModuleLoader__.load({
         egressFailed && dismissedEgress !== (egress.message ?? '')
           ? h(
               'div',
-              { className: 'dshtunnel-alert warn', key: 'egress' },
+              { className: 'dshtunnel-alert warn', key: 'egress', role: 'status', 'aria-live': 'polite' },
               h('span', null, h('b', null, `${t('egressWarningTitle')}: `), egress.message),
               h(
                 'button',
@@ -919,7 +944,7 @@ window.__ModuleLoader__.load({
         error
           ? h(
               'div',
-              { className: 'dshtunnel-alert error', key: 'error' },
+              { className: 'dshtunnel-alert error', key: 'error', role: 'alert' },
               h('span', null, h('b', null, `${t('errorTitle')}: `), error),
               h('button', { type: 'button', onClick: () => setError(''), 'aria-label': t('dismiss') }, '×'),
             )
@@ -927,9 +952,9 @@ window.__ModuleLoader__.load({
         notice
           ? h(
               'div',
-              { className: 'dshtunnel-alert notice', key: 'notice' },
+              { className: 'dshtunnel-alert notice', key: 'notice', role: 'status', 'aria-live': 'polite' },
               h('span', null, h('b', null, `${t('noticeTitle')}: `), notice),
-              h('button', { type: 'button', onClick: () => setNotice(''), 'aria-label': t('dismiss') }, '×'),
+              h('button', { type: 'button', onClick: () => showNotice(''), 'aria-label': t('dismiss') }, '×'),
             )
           : null,
 
@@ -972,6 +997,7 @@ window.__ModuleLoader__.load({
               className: 'dshtunnel-input',
               type: 'url',
               inputMode: 'url',
+              'aria-label': t('subscriptionUrlLabel'),
               autoComplete: 'off',
               spellCheck: false,
               // 输入框现在是空的，用户需要知道订阅其实已经保存了。
@@ -1125,7 +1151,9 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   { className: 'dshtunnel-list' },
-                  visibleNodes.map((node) =>
+                  visibleNodes.length === 0
+                    ? h('p', { className: 'dshtunnel-muted' }, t('filterEmpty'))
+                    : visibleNodes.map((node) =>
                     h(
                       'button',
                       {
@@ -1176,6 +1204,7 @@ window.__ModuleLoader__.load({
               type: 'text',
               autoComplete: 'off',
               spellCheck: false,
+              'aria-label': t('directHostLabel'),
               placeholder: t('directPlaceholder'),
               value: directDraft,
               disabled: connected || working,
