@@ -655,3 +655,32 @@ test('已连接时不允许改「允许不安全节点」/直连名单（A1）',
     assert.equal((await t.state()).selected, 'demo', '关闭后应回退到可用节点');
   } finally { t.kill(); }
 });
+
+
+test('state.json 读不出来时，setIpv6/setDirectHosts 必须拒绝写盘，磁盘逐字节不变（P1-1）', async () => {
+  // saveState() 里的 stateLoaded 守卫是「读盘失败 → 用空状态覆盖磁盘」的最后
+  // 一道防线；此前只有 setAutoConnect 自己那份同名守卫有用例，走 saveState()
+  // 的其它入口零覆盖。删掉 index.js 的守卫后，setIpv6 会把 nodes 写成 [] 并回
+  // ok:true —— 本用例就是守护这条链的（P1-1）。
+  //
+  // 注意：坏状态下 state.nodes 为空，select 会先报「节点不存在」，触达不到
+  // saveState()，所以不把 select 算作这条守卫的覆盖入口。
+  const t = await bootWithBrokenState();
+  try {
+    const failure = await t.state();
+    assert.equal(failure.phase, 'error', '前提：读取失败必须被标记出来');
+    const diskBefore = await readFile(t.stateFile, 'utf8');
+
+    const calls = [
+      { action: 'setIpv6', ipv6: true },
+      { action: 'setDirectHosts', directHosts: ['example.com'] },
+      { action: 'setAllowInsecure', allowInsecure: true },
+    ];
+    for (const call of calls) {
+      const res = await t.call(call);
+      assert.equal(res.ok, false, call.action + ' 读盘失败时必须报错，不能回 ok:true');
+      assert.match(res.error?.message ?? '', /本地状态读取失败/, call.action + ' 的错误要说清是读取失败');
+      assert.equal(await readFile(t.stateFile, 'utf8'), diskBefore, call.action + ' 不能动磁盘');
+    }
+  } finally { t.kill(); }
+});
