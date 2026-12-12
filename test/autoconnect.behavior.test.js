@@ -2,7 +2,7 @@
 // 通过 HTTP API 驱动，断言可观察的状态与磁盘内容。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { boot, demoNode } from './helpers/tunnel-harness.js';
 
 test('旧版 state.json 没有 autoConnect 字段时按关闭处理', async () => {
@@ -80,14 +80,12 @@ test('关着自动连接且有节点时，启动不发起连接', async () => {
 test('断开之后，排队中的连接必须作废（不能偷偷连上）', async () => {
   // 被审查指出的 P1：队列被占住时用户点断开，队列一空排队的 connect
   // 会把 cancelRequested 重置并一路连下去。
-  const t = await boot({ autoConnect: false });
+  //
+  // 占住队列的方式必须是可控的：以前用不可路由公网地址等真实网络超时，
+  // 对端一旦秒回 RST 用例就红。现在用假内核把配置自检拖慢 900ms。
+  const t = await boot({ autoConnect: false, fakeCore: true, slowCheckMs: 900 });
   try {
-    // 占住队列。
-    //
-    // 不能用 127.0.0.1 的本地服务：SSRF 防护会在入队前就同步拒绝内部地址，
-    // 订阅请求立刻返回，队列根本没被占住 —— 测的就不是竞态了。
-    // 用不可路由的公网地址，请求会挂到超时，队列才真正被占住。
-    const slow = t.call({ action: 'subscribe', url: 'http://8.8.8.8:9/sub' });
+    const first = t.call({ action: 'connect' });
     await t.wait(150);
 
     const queued = t.call({ action: 'connect' });
@@ -97,15 +95,11 @@ test('断开之后，排队中的连接必须作废（不能偷偷连上）', as
     assert.equal(disc.state.phase, 'idle');
     assert.equal(disc.state.connected, false);
 
-    // 等订阅超时、队列空出来，排队任务真正执行完毕
-    await Promise.race([slow, t.wait(25000)]);
-    const queuedResult = await Promise.race([
-      queued,
-      t.wait(15000).then(() => ({ timedOut: true })),
-    ]);
-    assert.equal(queuedResult.timedOut, undefined, '排队中的连接必须自己结束');
+    const firstResult = await first;
+    assert.equal(firstResult.ok, false, '被断开的第一次连接必须结束');
+    assert.match(firstResult.error?.message ?? '', /取消/, '第一次连接应被取消');
 
-    // 核心断言：以「已取消」结束，而不是继续走到内核缺失那一步。
+    const queuedResult = await queued;
     assert.equal(queuedResult.ok, false);
     assert.match(
       queuedResult.error?.message ?? '',
@@ -132,10 +126,10 @@ test('没有断开时，连接照常执行到内核那一步（不能误伤正�
 test('队列被占住时，切换开关依然立即落盘（不能排队）', async () => {
   // 审查实机证据 A：慢订阅占住队列时勾一下开关，1 秒后磁盘仍是旧值。
   // 开关只是偏好写入，不碰运行时，排队只会让它拖在别人后面。
-  const t = await boot({ autoConnect: true });
+  // 用假内核的慢自检占住 taskQueue（不依赖真实网络）。
+  const t = await boot({ autoConnect: true, fakeCore: true, slowCheckMs: 900 });
   try {
-    // 不可路由地址占住队列（127.0.0.1 会被 SSRF 提前拒绝，占不住）
-    const slow = t.call({ action: 'subscribe', url: 'http://8.8.8.8:9/sub' });
+    const first = t.call({ action: 'connect' });
     await t.wait(150);
 
     const started = Date.now();
@@ -146,7 +140,9 @@ test('队列被占住时，切换开关依然立即落盘（不能排队）', as
     assert.equal((await t.disk()).autoConnect, false, '开关必须立即落盘，不能等队列清空');
     assert.ok(elapsed < 500, '切换开关不能被慢任务拖住，实测 ' + elapsed + 'ms');
 
-    await Promise.race([slow, t.wait(25000)]);
+    // 收尾：断开并等第一次连接退出，避免留下挂着的任务。
+    await t.call({ action: 'disconnect' });
+    await first;
   } finally { t.kill(); }
 });
 
@@ -276,9 +272,9 @@ test('删除订阅不会把自动连接开关一起删掉', async () => {
 test('智能体工具路径的 connect 同样必须在断开后作废', async () => {
   // dispatch 与 tools.register 的 execute 各写了一遍「入队时取代号」。
   // 行为测试原来只驱动 HTTP API，工具那一份写错了没有任何用例会发现。
-  const t = await boot({ autoConnect: false });
+  const t = await boot({ autoConnect: false, fakeCore: true, slowCheckMs: 900 });
   try {
-    const slow = t.call({ action: 'subscribe', url: 'http://8.8.8.8:9/sub' });
+    const first = t.call({ action: 'connect' });
     await t.wait(150);
 
     const queued = t.tool({ action: 'connect' });
@@ -287,11 +283,10 @@ test('智能体工具路径的 connect 同样必须在断开后作废', async ()
     const disc = await t.call({ action: 'disconnect' });
     assert.equal(disc.state.phase, 'idle');
 
-    await Promise.race([slow, t.wait(25000)]);
+    await first;
     let failure = null;
     try {
-      const value = await Promise.race([queued, t.wait(15000).then(() => ({ timedOut: true }))]);
-      if (value && value.timedOut) failure = new Error('排队中的工具连接没有自己结束');
+      await queued;
     } catch (error) {
       failure = error;
     }
@@ -545,5 +540,110 @@ test('state.json 读不出来时，重新导入仍能恢复（不能被锁死）
     const toggle = await t.call({ action: 'setAutoConnect', autoConnect: true });
     assert.equal(toggle.ok, true, '恢复之后设置必须能正常保存');
     assert.equal((await t.disk()).autoConnect, true, '恢复之后的写盘必须真的落盘');
+  } finally { t.kill(); }
+});
+
+test('读盘失败时 setAutoConnect(false) 也必须报错，不能回 ok:true（D2）', async () => {
+  // 同值早退原本排在 stateLoaded 守卫之前：state 停在默认 false，于是
+  // setAutoConnect(false) 直接回 ok:true，而磁盘一个字节没动 —— 同一个 API
+  // 对 true / false 给出两种口径。
+  const t = await bootWithBrokenState();
+  try {
+    const failure = await t.state();
+    assert.equal(failure.phase, 'error', '前提：读取失败必须被标记出来');
+
+    const res = await t.call({ action: 'setAutoConnect', autoConnect: false });
+    assert.equal(res.ok, false, '读盘失败时任何一次写入都必须报错');
+    assert.match(res.error?.message ?? '', /本地状态读取失败/);
+    assert.equal(await readFile(t.stateFile, 'utf8'), BROKEN_STATE, '磁盘上的原文件必须原样保留');
+  } finally { t.kill(); }
+});
+
+test('带 UTF-8 BOM 的 state.json 必须正常读取，不能按损坏处理（D4）', async () => {
+  // Windows 编辑器很容易写出带 BOM 的 UTF-8；JSON.parse 不认 BOM，以前会走
+  // 「读失败 → 用空状态覆盖磁盘」的自救路径，把 ipv6 / directHosts 等设置清空。
+  const seed = JSON.stringify({
+    version: 1,
+    subscriptionUrl: '',
+    nodes: [demoNode],
+    selected: 'demo',
+    updatedAt: null,
+    format: 'yaml',
+    warnings: [],
+    userinfo: null,
+    hosts: {},
+    allowInsecure: true,
+    ipv6: true,
+    directHosts: ['example.com'],
+    autoConnect: false,
+  }, null, 2);
+  const t = await boot({ rawState: `\uFEFF${seed}` });
+  try {
+    const state = await t.state();
+    assert.equal(state.phase, 'idle', 'BOM 不是损坏，不能进入 error');
+    assert.equal(state.subscription.ipv6, true, 'BOM 不能让 ipv6 设置丢失');
+    assert.equal(state.nodes.length, 1);
+    assert.equal(state.selected, 'demo');
+    assert.deepEqual(state.directHosts, ['example.com'], 'BOM 不能让直连名单丢失');
+    const diskRaw = await readFile(t.stateFile, 'utf8');
+    assert.equal(diskRaw.charCodeAt(0), 0xFEFF, '磁盘原文件应保持原样（带 BOM）');
+    assert.match(diskRaw, /"ipv6": true/, '磁盘内容也应保持原样');
+  } finally { t.kill(); }
+});
+
+test('state.json 损坏时先备份原文件，再报错（D4：可恢复证据）', async () => {
+  const t = await boot({ nodes: [demoNode], autoConnect: false });
+  try {
+    await writeFile(t.stateFile, BROKEN_STATE);
+    await t.reapply();
+    await t.wait(400);
+
+    const files = await readdir(t.dir);
+    const backup = files.find((name) => name.startsWith('state.json.broken-'));
+    assert.ok(backup, '损坏的 state.json 必须先备份，不能只剩一句报错');
+    assert.equal(await readFile(`${t.dir}/${backup}`, 'utf8'), BROKEN_STATE, '备份内容必须与原文件一致');
+    const state = await t.state();
+    assert.equal(state.phase, 'error');
+    assert.match(state.lastError ?? '', /备份/, '错误信息要告诉用户备份文件名');
+  } finally { t.kill(); }
+});
+
+test('热重载会终止旧内核，而不是留下孤儿进程（B2）', async () => {
+  const t = await boot({ fakeCore: true, egress: 'ok' });
+  try {
+    await t.call({ action: 'connect' });
+    await t.wait(800);
+    const before = await t.coreStats();
+    assert.equal(before.spawns, 1, '前提：只有一个内核');
+    assert.equal(before.terminations, 0);
+
+    await t.reapply();
+    await t.wait(500);
+    const after = await t.coreStats();
+    assert.ok(after.terminations >= 1, '重载必须终止旧内核，不能留下孤儿进程');
+
+    const state = await t.state();
+    assert.equal(state.connected, false);
+    assert.equal(state.phase, 'idle');
+  } finally { t.kill(); }
+});
+
+test('重载落在连接中：旧流程不能把新实例标成 connected（B3）', async () => {
+  const t = await boot({ fakeCore: true, slowCheckMs: 900 });
+  try {
+    const pending = t.call({ action: 'connect' });
+    await t.wait(150);
+    await t.reapply();
+
+    const result = await pending;
+    assert.equal(result.ok, false, '旧实例的连接必须被作废');
+    assert.match(result.error?.message ?? '', /重新加载|作废/);
+
+    const state = await t.state();
+    assert.equal(state.connected, false, '不能出现 connected=true 但端口全 null 的僵尸状态');
+    assert.equal(state.port, null);
+    assert.notEqual(state.phase, 'connected');
+    const stats = await t.coreStats();
+    assert.equal(stats.spawns, 0, '旧流程应在拉起内核前就被截断');
   } finally { t.kill(); }
 });

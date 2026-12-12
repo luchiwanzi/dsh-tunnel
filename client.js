@@ -93,6 +93,7 @@ window.__ModuleLoader__.load({
       noticeTitle: 'Done',
       dismiss: 'Dismiss',
       loading: 'Reading tunnel state…',
+      retry: 'Retry',
       clearNeedsDisconnect: 'Disconnect before removing the subscription.',
       updateNeedsDisconnect: 'Disconnect before updating the subscription.',
       startHint: 'Add a subscription, then connect.',
@@ -212,6 +213,7 @@ window.__ModuleLoader__.load({
       noticeTitle: '完成',
       dismiss: '关闭',
       loading: '正在读取隧道状态…',
+      retry: '重试',
       clearNeedsDisconnect: '请先断开连接，再删除订阅。',
       updateNeedsDisconnect: '请先断开连接，再更新订阅。',
       startHint: '添加订阅后即可连接。',
@@ -438,6 +440,9 @@ window.__ModuleLoader__.load({
       const [filter, setFilter] = useState('');
       const [delays, setDelays] = useState({});
       const [directDraft, setDirectDraft] = useState('');
+      // 出口失败横幅的关闭状态：记住被关掉的那条 message，探测结果变化后
+      // （message 变了）重新出现；连接恢复后清空。
+      const [dismissedEgress, setDismissedEgress] = useState('');
       const getLocale = props.locale?.get;
       const subscribeLocale = props.locale?.subscribe;
       const [activeLocale, setActiveLocale] = useState(() => getLocale?.().active ?? 'zh');
@@ -478,18 +483,26 @@ window.__ModuleLoader__.load({
       const egress = snapshot?.egress || {};
       const egressFailed = connected && egress.status === 'failed';
       const egressChecking = connected && egress.status === 'checking';
+      useEffect(() => {
+        // 连接/探测恢复后清空关闭状态：下一次失败即使文案相同也要重新出现。
+        if (!egressFailed) setDismissedEgress('');
+      }, [egressFailed]);
       // 自动连接是**后端**发起的：busy 一直是空的，但后端确实在 preparing /
       // downloading / starting。只看 busy 决定要不要轮询，会让设置页停在打开
       // 那一刻的进度文案上 —— 首次连接要 1~2 分钟，用户会以为卡死。
       const backendConnecting = phase === 'preparing' || phase === 'downloading' || phase === 'starting';
 
       useEffect(() => {
-        if (busy !== 'connect' && busy !== 'disconnect' && !backendConnecting && !egressChecking) return;
+        // 页面必须能发现「后端自己变了」：agent 调用 connect/disconnect、内核崩溃、
+        // 自动连接在 1.2s 延迟窗口内完成 —— 这些都不会改变本组件的 busy，也不能
+        // 指望上一份快照里已经出现 preparing。所以始终保留心跳；忙态/探测中加快。
+        const fast = busy === 'connect' || busy === 'disconnect' || backendConnecting || egressChecking;
+        const intervalMs = fast ? 700 : 2000;
         const timer = setInterval(() => {
           request('state')
             .then((data) => setSnapshot(data.state))
             .catch(() => {});
-        }, 700);
+        }, intervalMs);
         return () => clearInterval(timer);
       }, [busy, backendConnecting, egressChecking]);
 
@@ -738,10 +751,31 @@ window.__ModuleLoader__.load({
         return `${value} ms`;
       }
 
+      // 首次 state 失败时不要只剩一句错误：后端可能只是还没起来/瞬时失败，
+      // 给一个重试入口，用户不必关掉设置页再打开。
+      async function reloadSnapshot() {
+        setError('');
+        try {
+          const data = await request('state');
+          setSnapshot(data.state);
+        } catch (reason) {
+          setError(reason instanceof Error ? reason.message : String(reason));
+        }
+      }
+
       const shell = (children) => h('div', { className: 'dshtunnel-root' }, h('style', { key: 'style' }, CSS), children);
 
       if (snapshot === null) {
-        return shell(h('div', { className: 'dshtunnel-loading' }, error || t('loading')));
+        return shell(
+          h(
+            'div',
+            { className: 'dshtunnel-loading' },
+            h('span', null, error || t('loading')),
+            error
+              ? h('button', { type: 'button', className: 'dshtunnel-btn', onClick: reloadSnapshot }, t('retry'))
+              : null,
+          ),
+        );
       }
 
       const userinfo = snapshot.subscription.userinfo;
@@ -836,7 +870,10 @@ window.__ModuleLoader__.load({
               h('input', {
                 type: 'checkbox',
                 checked: snapshot.subscription.autoConnect === true,
-                disabled: working,
+                // 没有可用节点时后端 scheduleAutoConnect 会直接跳过；允许多勾会让
+                // 「下次打开 DSH 会自动连接」变成一句做不到的承诺。用 nodeCount
+                // （activeNodes）而不是 nodes.length：全被安全策略隐藏时也不可用。
+                disabled: working || (snapshot.subscription.nodeCount ?? 0) === 0,
                 onChange: (event) => toggleAutoConnect(event.target.checked),
                 'aria-label': t('autoConnect'),
               }),
@@ -851,11 +888,22 @@ window.__ModuleLoader__.load({
         // 已连接但出口检测失败：连接状态保留（内核确实起来了），但必须让用户
         // 看到「流量可能出不去」。自动连接场景下用户不在设置页，这条提示是
         // 他打开设置页后唯一能发现「绿灯但打不开网页」的地方。
-        egressFailed
+        // 允许关闭：文案本身就说「可忽略本提示」，不能给一个关不掉、又必然
+        // 无法通过「测试出口」消除的黄条。
+        egressFailed && dismissedEgress !== (egress.message ?? '')
           ? h(
               'div',
               { className: 'dshtunnel-alert warn', key: 'egress' },
               h('span', null, h('b', null, `${t('egressWarningTitle')}: `), egress.message),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  onClick: () => setDismissedEgress(egress.message ?? ''),
+                  'aria-label': t('dismiss'),
+                },
+                '×',
+              ),
             )
           : null,
 

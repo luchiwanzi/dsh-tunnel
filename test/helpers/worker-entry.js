@@ -49,21 +49,46 @@ if (fakeCore) {
 // 请求仍走真实 fetch。这样 connectInternal 的其它步骤保持真实行为。
 const realFetch = globalThis.fetch.bind(globalThis);
 const EGRESS_HOSTS = ['ifconfig.me', 'api.ipify.org', 'ipinfo.io'];
+const abortError = () => {
+  const error = new Error('The operation was aborted');
+  error.name = 'AbortError';
+  return error;
+};
+/** 让桩真的响应 init.signal：AbortSignal.timeout 到期时 fetch 必须 reject。 */
+function withAbort(promise, signal) {
+  if (signal === undefined || signal === null) return promise;
+  if (signal.aborted === true) return Promise.reject(abortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
+    );
+  });
+}
 globalThis.fetch = (input, init) => {
   const url = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : String(input));
   if (EGRESS_HOSTS.some((host) => url.includes(host))) {
     egressCounter.value += 1;
-    if (egressMode === 'fail') return Promise.reject(new TypeError('fetch failed: connect ECONNREFUSED 203.0.113.1:443'));
-    if (egressMode === 'hang') return new Promise(() => {});
-    const ip = '198.51.100.9';
-    const respond = () => new Response(JSON.stringify({ ip }), {
+    const signal = init?.signal;
+    const respond = () => new Response(JSON.stringify({ ip: '198.51.100.9' }), {
       status: 200,
       headers: { 'content-type': 'application/json' },
     });
-    if (egressMode === 'slow-ok') {
-      return new Promise((resolve) => setTimeout(() => resolve(respond()), Number(workerData.egressDelayMs) || 1200));
+    const httpError = (status) => new Response(`egress http ${status}`, { status });
+    if (egressMode === 'fail') return withAbort(Promise.reject(new TypeError('fetch failed: connect ECONNREFUSED 203.0.113.1:443')), signal);
+    if (egressMode === 'hang') return withAbort(new Promise(() => {}), signal);
+    // 全部检测服务都 HTTP 5xx：覆盖 runEgressCheck 的 !response.ok 分支。
+    if (egressMode === 'http-502') return withAbort(Promise.resolve(httpError(502)), signal);
+    // 第一个服务失败、第二个成功：覆盖「三个服务依次回落」分支。
+    if (egressMode === 'fallback') {
+      return withAbort(Promise.resolve(url.includes('ifconfig.me') ? httpError(502) : respond()), signal);
     }
-    return Promise.resolve(respond());
+    if (egressMode === 'slow-ok') {
+      return withAbort(new Promise((resolve) => setTimeout(() => resolve(respond()), Number(workerData.egressDelayMs) || 1200)), signal);
+    }
+    return withAbort(Promise.resolve(respond()), signal);
   }
   return realFetch(input, init);
 };
@@ -125,30 +150,52 @@ function startFakeCoreApi(configPath) {
   return server;
 }
 
-/** 配置自检（mihomo -t）：直接给一份「通过」的结论。 */
+/** 配置自检（mihomo -t）：给一份「通过」的结论；slowCheckMs 用来占住队列。 */
 function fakeCheckHandle() {
+  const slowMs = Number(workerData.slowCheckMs) || 0;
+  const done = slowMs > 0
+    ? new Promise((resolve) => setTimeout(() => resolve({ exitCode: 0 }), slowMs))
+    : Promise.resolve({ exitCode: 0 });
   return {
     collected: {
       stdout: { readFrom: () => ({ text: 'configuration file test is successful' }) },
       stderr: { readFrom: () => ({ text: '' }) },
     },
-    done: Promise.resolve({ exitCode: 0 }),
+    done,
     terminate() {},
     waitForExit() { return Promise.resolve(); },
   };
 }
 
-/** 真正的内核进程替身：起 API server，进程永不退出，直到 terminate()。 */
+// 假内核的统计与崩溃入口：内核退出路径（failFromCoreExit）必须能被测试触发。
+const coreStats = { spawns: 0, terminations: 0 };
+let activeFakeCore = null;
+
+/** 真正的内核进程替身：起 API server；done 默认永不落定，崩溃时可显式结束。 */
 function fakeCoreHandle() {
   const server = startFakeCoreApi(path.join(workerData.dir, 'config.yaml'));
-  return {
-    // 内核一直活着：done 永远不落定，模拟正常运行的子进程。
-    done: new Promise(() => {}),
+  coreStats.spawns += 1;
+  let logText = '';
+  let resolveDone = null;
+  const done = new Promise((resolve) => { resolveDone = resolve; });
+  const state = {
+    crashed: false,
+    crash() {
+      if (state.crashed) return;
+      state.crashed = true;
+      logText = 'level=error msg="fake core exited for test"';
+      resolveDone({ exitCode: 1, signal: null });
+    },
+  };
+  activeFakeCore = state;
+  const handle = {
+    done,
     collected: {
-      stdout: { readFrom: () => ({ text: '' }) },
+      stdout: { readFrom: () => ({ text: logText }) },
       stderr: { readFrom: () => ({ text: '' }) },
     },
     terminate() {
+      coreStats.terminations += 1;
       try {
         server.closeAllConnections?.();
         server.close();
@@ -158,6 +205,7 @@ function fakeCoreHandle() {
     },
     waitForExit() { return Promise.resolve(); },
   };
+  return handle;
 }
 
 const ctx = {
@@ -257,6 +305,20 @@ parentPort.on('message', async (msg) => {
   if (msg.type === 'egressMode') {
     egressMode = typeof msg.mode === 'string' ? msg.mode : egressMode;
     parentPort.postMessage({ id: msg.id, result: { mode: egressMode } });
+    return;
+  }
+  // 让假内核「真的退出」：覆盖 handle.done → failFromCoreExit 的崩溃路径。
+  if (msg.type === 'crashCore') {
+    if (activeFakeCore === null) {
+      parentPort.postMessage({ id: msg.id, error: '当前没有运行中的假内核' });
+      return;
+    }
+    activeFakeCore.crash();
+    parentPort.postMessage({ id: msg.id, result: { ok: true } });
+    return;
+  }
+  if (msg.type === 'coreStats') {
+    parentPort.postMessage({ id: msg.id, result: { ...coreStats } });
     return;
   }
   if (msg.type === 'sleep') {

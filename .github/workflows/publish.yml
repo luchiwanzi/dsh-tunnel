@@ -34,6 +34,13 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      # 发布前必须过门禁：否则一次版本 bump 就能把没有跑过测试的代码直接推到 npm。
+      # 与 ci.yml 保持同一套命令；lint 失败或任一测试失败都会挡住 publish。
+      - name: 测试与静态检查
+        run: |
+          pnpm exec eslint .
+          pnpm test
+
       - name: 环境诊断
         run: |
           echo "=== node / npm / pnpm ==="

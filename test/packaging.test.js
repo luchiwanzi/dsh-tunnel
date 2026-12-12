@@ -78,6 +78,9 @@ test('dsh.client.inject 覆盖 client.js 实际用到的宿主服务', () => {
     ['@deepseek-ai/dsh-client-ui-settings', /settings\.section/],
   ];
   for (const [dep, used] of needs) {
-    if (used.test(source)) assert.ok(inject.includes(dep), `client.js 用到 ${dep}，但 dsh.client.inject 没有声明`);
+    // 不能写成 if (used.test(source)) assert(...)：正则匹配不到时会静默通过，
+    // 等于这条检查随 client.js 一起失效。先断言「使用特征确实存在」，再断言声明。
+    assert.ok(used.test(source), `测试失效：client.js 里找不到 ${dep} 的使用特征，需要更新这条检查`);
+    assert.ok(inject.includes(dep), `client.js 用到 ${dep}，但 dsh.client.inject 没有声明`);
   }
 });

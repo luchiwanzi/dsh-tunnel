@@ -9,6 +9,7 @@
 // 控制，因此不依赖真实外网，结果稳定。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdir, rm } from 'node:fs/promises';
 import { boot, demoNode } from './helpers/tunnel-harness.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -70,8 +71,10 @@ test('已连接但出口不通：连接保持 connected，状态降级为 failed
     assert.equal(s.phase, 'connected', '不能把已经建立的连接翻成失败');
     assert.equal(s.connected, true);
     assert.equal(s.lastError, null, 'lastError 只属于 error 阶段，不能被出口失败污染');
-    assert.match(s.egress.message, /出口检测失败/);
     assert.match(s.egress.message, /未通过内核延迟测试/, '节点级延迟测试失败时要说清是节点不可达');
+    // A3：message 不再自带「出口检测失败：」前缀，前缀由状态行/界面标题提供；
+    // 否则界面会出现「出口检测未通过: 出口检测失败：…」的重复。
+    assert.doesNotMatch(s.egress.message, /^出口检测失败：/, 'message 不应重复界面标题的前缀');
     const tool = await t.tool({ action: 'status' });
     assert.equal(tool.ok, true);
     assert.match(tool.message, /出口检测失败/, '智能体读到的状态行也要带出出口失败');
@@ -205,7 +208,7 @@ test('自动连接场景同样会标记出口失败（用户不在设置页也�
     assert.equal(s.connected, true, '自动连接必须真的连上');
     assert.equal(s.phase, 'connected');
     assert.equal(s.egress.status, 'failed');
-    assert.match(s.egress.message, /出口检测失败/);
+    assert.match(s.egress.message, /未通过内核延迟测试/);
   } finally {
     t.kill();
   }
@@ -250,6 +253,129 @@ test('出口检测结果只存在于运行时，不写进 state.json', async () 
     const disk = await t.disk();
     assert.equal(disk.egress, undefined, '对「此刻网络」的观察不是用户设置，不能落盘');
     assert.equal(disk.lastError, undefined, 'lastError 本来就不落盘');
+  } finally {
+    t.kill();
+  }
+});
+
+test('出口检测：HTTP 5xx 与「三个服务依次回落」两条分支都要走到', async () => {
+  // C1：假网络以前只有 ok/fail/hang，runEgressCheck 的 !response.ok 与多服务
+  // 回落分支从未执行。http-502：三个服务全 502；fallback：第一个 502、第二个成功。
+  const allFiveHundred = await boot({ fakeCore: true, egress: 'http-502' });
+  try {
+    await allFiveHundred.call({ action: 'connect' });
+    const failed = await waitForState(allFiveHundred, (x) => x.egress?.status === 'failed');
+    assert.match(failed.egress.message, /HTTP 502/);
+    assert.equal(await allFiveHundred.egressCalls(), 3, '三个服务都必须尝试过');
+  } finally {
+    allFiveHundred.kill();
+  }
+
+  const fallback = await boot({ fakeCore: true, egress: 'fallback' });
+  try {
+    await fallback.call({ action: 'connect' });
+    const ok = await waitForState(fallback, (x) => x.egress?.status === 'ok');
+    assert.equal(ok.egress.status, 'ok');
+    assert.equal(await fallback.egressCalls(), 2, '第一个服务失败后必须回落到第二个');
+  } finally {
+    fallback.kill();
+  }
+});
+
+test('手动测试失败不能覆盖后台探测给出的可执行诊断（A5）', async () => {
+  const t = await boot({ fakeCore: true, egress: 'fail', nodeDelay: true });
+  try {
+    await t.call({ action: 'connect' });
+    const background = await waitForState(t, (x) => x.egress?.status === 'failed');
+    assert.match(background.egress.message, /检测服务/, '前提：后台探测给出的是检测服务分支');
+
+    const manual = await t.call({ action: 'test' });
+    assert.equal(manual.ok, false);
+    const after = (await t.state()).egress;
+    assert.equal(after.status, 'failed');
+    assert.match(after.message, /检测服务/, '手动失败也应复用 describeEgressFailure');
+    assert.notEqual(
+      after.message,
+      'fetch failed: connect ECONNREFUSED 203.0.113.1:443',
+      '不能被裸 fetch 错误覆盖（必须保留可执行诊断）',
+    );
+  } finally {
+    t.kill();
+  }
+});
+
+test('内核退出：phase=error、connected=false、端口与出口结论全部清空（C2）', async () => {
+  const t = await boot({ fakeCore: true, egress: 'ok' });
+  try {
+    await t.call({ action: 'connect' });
+    await waitForState(t, (x) => x.egress?.status === 'ok');
+    assert.equal((await t.state()).connected, true);
+
+    await t.crashCore();
+    const crashed = await waitForState(t, (x) => x.phase === 'error');
+    assert.equal(crashed.connected, false);
+    assert.match(crashed.lastError ?? '', /mihomo 已退出/);
+    assert.equal(crashed.port, null);
+    assert.equal(crashed.coreVersion, null);
+    assert.equal(crashed.egress.status, 'unknown');
+    assert.equal(crashed.exitIp, null);
+  } finally {
+    t.kill();
+  }
+});
+
+test('热重载后旧实例迟到的出口结论不能污染新连接（B1：代号不能归零）', async () => {
+  // 旧探测在重载前已经发出（slow-ok，700ms 后成功）。重载后新连接探测失败；
+  // 若 apply() 把 generation/egressEpoch 归零，新连接会重新撞成同一组代号，
+  // 旧实例迟到的 ok 就会被当成当前连接的结论（假 ok + 错出口 IP）。
+  const t = await boot({ fakeCore: true, egress: 'slow-ok', egressDelayMs: 700 });
+  try {
+    await t.call({ action: 'connect' });
+    await t.wait(100);
+    await t.reapply();
+    await t.setEgressMode('fail');
+    const second = await t.call({ action: 'connect' });
+    assert.equal(second.ok, true, JSON.stringify(second));
+    await waitForState(t, (x) => x.egress?.status === 'failed');
+
+    // 旧探测在此后约 700ms 落定；等它过去。
+    await t.wait(1200);
+    const after = await t.state();
+    assert.equal(after.egress.status, 'failed', '旧实例迟到的 ok 不能覆盖新连接');
+    assert.equal(after.exitIp, null, '旧实例的出口 IP 不能写到新连接上');
+  } finally {
+    t.kill();
+  }
+});
+
+test('选节点写盘失败时，旧节点的出口结论也必须先作废（D3）', async () => {
+  const secondNode = {
+    name: 'second',
+    type: 'ss',
+    server: '127.0.0.1',
+    port: 8389,
+    cipher: 'aes-128-gcm',
+    password: 'x',
+  };
+  const t = await boot({ fakeCore: true, nodes: [demoNode, secondNode], egress: 'ok' });
+  try {
+    await t.call({ action: 'connect' });
+    await waitForState(t, (x) => x.egress?.status === 'ok');
+    assert.equal((await t.state()).exitIp, '198.51.100.9');
+    await t.setEgressMode('fail');
+
+    // 让 saveState 失败：把 state.json 换成同名目录。
+    await rm(t.stateFile, { force: true });
+    await mkdir(t.stateFile);
+    const res = await t.call({ action: 'select', name: 'second' });
+    assert.equal(res.ok, false, '写盘失败必须如实报错');
+
+    const justSelected = await t.state();
+    assert.equal(justSelected.selected, 'second', '内核已经切到新节点');
+    assert.equal(justSelected.exitIp, null, '旧节点的出口 IP 必须在写盘之前就作废');
+    assert.notEqual(justSelected.egress.status, 'ok', '旧节点的 ok 结论不能留着');
+    const failed = await waitForState(t, (x) => x.egress?.status === 'failed');
+    assert.equal(failed.egress.status, 'failed', '重探测必须照常发生');
   } finally {
     t.kill();
   }

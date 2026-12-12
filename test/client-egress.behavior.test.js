@@ -11,7 +11,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createRuntime, textOf, findByText } from './helpers/react-shim.js';
+import { createRuntime, find, findByText, textOf } from './helpers/react-shim.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.dirname(here);
@@ -249,5 +249,92 @@ test('首次连接耗时文案与实测一致（中文 1～2 分钟 / 英文 1�
     assert.doesNotMatch(textOf(en.view.tree), /30–60s/);
   } finally {
     en.restore();
+  }
+});
+
+test('后端自己变化时，没有 busy 的页面也要靠心跳发现（A1）', async () => {
+  // agent 调 connect/断内核崩溃/自动连接在 1.2s 延迟窗口内完成：这些都不会让
+  // 本组件的 busy 变化。页面必须无条件低频轮询，否则会永久停在旧状态。
+  const harness = mountSettings((_body, count) => (count === 1
+    ? baseState({ phase: 'idle' })
+    : baseState({ phase: 'connected', connected: true, port: 17900, egress: { status: 'ok', message: null, latencyMs: 20 } })));
+  try {
+    await harness.view.flush();
+    assert.match(textOf(harness.view.tree), /未连接/);
+    await harness.view.flush(2300);
+    const states = harness.actions().filter((action) => action === 'state').length;
+    assert.ok(states >= 2, `空闲状态也必须有心跳（实际 ${states} 次）`);
+    assert.match(textOf(harness.view.tree), /已连接/, '心跳应把后端的连接状态同步过来');
+  } finally {
+    harness.restore();
+  }
+});
+
+test('「出口异常」警告条可以关闭，且不会重复横幅前缀（A2/A3）', async () => {
+  const message = 'fetch failed；若网页与模型请求仍能正常使用，说明是本机到出口检测服务的网络被拦截，可忽略本提示';
+  const harness = mountSettings(() => baseState({
+    phase: 'connected',
+    connected: true,
+    port: 17900,
+    egress: { status: 'failed', message, latencyMs: null },
+  }));
+  try {
+    await harness.view.flush();
+    const text = textOf(harness.view.tree);
+    assert.match(text, /出口检测未通过/);
+    assert.doesNotMatch(text, /出口检测未通过: 出口检测失败/, '标题与正文不能重复「出口检测失败」');
+    const dismiss = findByText(harness.view.tree, '×');
+    assert.ok(dismiss !== null, '警告条必须有关闭按钮');
+    dismiss.props.onClick();
+    await harness.view.flush();
+    assert.doesNotMatch(textOf(harness.view.tree), /出口检测未通过/, '关闭后警告条必须消失');
+  } finally {
+    harness.restore();
+  }
+});
+
+test('没有可用节点时自动连接开关必须禁用（A4）', async () => {
+  const empty = mountSettings(() => baseState({
+    nodes: [],
+    subscription: { ...baseState().subscription, nodeCount: 0 },
+  }));
+  try {
+    await empty.view.flush();
+    const checkbox = find(empty.view.tree, (node) => node.type === 'input' && node.props['aria-label'] === '自动连接');
+    assert.ok(checkbox !== null);
+    assert.equal(checkbox.props.disabled, true, '没有可用节点时不能勾自动连接');
+  } finally {
+    empty.restore();
+  }
+
+  const usable = mountSettings(() => baseState());
+  try {
+    await usable.view.flush();
+    const checkbox = find(usable.view.tree, (node) => node.type === 'input' && node.props['aria-label'] === '自动连接');
+    assert.ok(checkbox !== null);
+    assert.equal(checkbox.props.disabled, false, '有节点时必须能勾');
+  } finally {
+    usable.restore();
+  }
+});
+
+test('首次 state 请求失败后给出重试入口，而不是永久停在骨架（D1）', async () => {
+  const harness = mountSettings((_body, count) => {
+    if (count === 1) throw new Error('backend not ready');
+    return baseState();
+  });
+  try {
+    await harness.view.flush();
+    const text = textOf(harness.view.tree);
+    assert.match(text, /backend not ready/);
+    const retry = findByText(harness.view.tree, '重试');
+    assert.ok(retry !== null, '骨架错误必须给重试按钮');
+    retry.props.onClick();
+    await harness.view.flush(100);
+    const after = textOf(harness.view.tree);
+    assert.match(after, /未连接/, '重试成功后必须渲染正常页面');
+    assert.doesNotMatch(after, /backend not ready/);
+  } finally {
+    harness.restore();
   }
 });

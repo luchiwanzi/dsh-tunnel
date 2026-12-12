@@ -7,7 +7,7 @@
 // 为什么用 worker 而不是 child_process：子进程的管道 stdio 在受限沙箱里会
 // 被拒绝（spawn EPERM）。worker 有独立的模块图与全局环境，隔离效果足够。
 import { Worker } from 'node:worker_threads';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
@@ -40,6 +40,11 @@ export async function boot({
   // 假内核的节点延迟测试是否通过：false 模拟「节点本身不可达」。
   nodeDelay = true,
   egressDelayMs = 0,
+  // 配置自检（假的 mihomo -t）延迟多久：用来可控地占住 taskQueue，
+  // 不再把行为测试押在真实网络对 8.8.8.8:9 的反应上。
+  slowCheckMs = 0,
+  // 直接写入 state.json 的原始文本（用于构造 BOM / 损坏状态）。
+  rawState = null,
 } = {}) {
   seq += 1;
   const dir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-w' + seq + '-'));
@@ -51,7 +56,7 @@ export async function boot({
     ipv6, directHosts: [], autoConnect,
   };
   if (typeof mutateState === 'function') mutateState(seed);
-  await writeFile(stateFile, JSON.stringify(seed, null, 2));
+  await writeFile(stateFile, typeof rawState === 'string' ? rawState : JSON.stringify(seed, null, 2));
 
   const worker = new Worker(entryPath, {
     // path.resolve 而不是 join：TUNNEL_ENTRY 既可以是被测入口的相对路径，
@@ -63,6 +68,7 @@ export async function boot({
       egress,
       nodeDelay,
       egressDelayMs,
+      slowCheckMs,
     },
   });
 
@@ -112,11 +118,21 @@ export async function boot({
   const state = async () => (await call({ action: 'state' })).state;
   /** 出口检测域名被请求了几次（用于断言每次连接只探测一次）。 */
   const egressCalls = async () => (await send({ type: 'egressCalls' })).count;
-  /** 切换出口网络行为：ok / fail / hang / slow-ok。 */
+  /** 切换出口网络行为：ok / fail / hang / slow-ok / http-502 / fallback。 */
   const setEgressMode = (mode) => send({ type: 'egressMode', mode });
+  /** 让假内核真实退出（走 handle.done → failFromCoreExit）。 */
+  const crashCore = () => send({ type: 'crashCore' });
+  /** 假内核的 spawn / terminate 次数：守护热重载不丢内核。 */
+  const coreStats = () => send({ type: 'coreStats' });
   const disk = async () => JSON.parse(await readFile(stateFile, 'utf8'));
   const wait = (ms) => send({ type: 'sleep', ms }, ms + 10000);
-  const kill = () => { worker.terminate().catch(() => {}); };
+  // 每轮测试都会 mkdtemp（带两份 1.1MB 占位数据），不清理会留下几十 MB/轮。
+  // terminate 是异步的，等它落定再删目录，避免和 worker 收尾竞争。
+  const kill = () => {
+    worker.terminate()
+      .catch(() => {})
+      .finally(() => { rm(dir, { recursive: true, force: true }).catch(() => {}); });
+  };
 
-  return { call, callBatch, tool, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode };
+  return { call, callBatch, tool, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode, crashCore, coreStats };
 }
