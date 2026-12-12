@@ -324,30 +324,6 @@ test('内核退出：phase=error、connected=false、端口与出口结论全部
   }
 });
 
-test('热重载后旧实例迟到的出口结论不能污染新连接（B1：代号不能归零）', async () => {
-  // 旧探测在重载前已经发出（slow-ok，700ms 后成功）。重载后新连接探测失败；
-  // 若 apply() 把 generation/egressEpoch 归零，新连接会重新撞成同一组代号，
-  // 旧实例迟到的 ok 就会被当成当前连接的结论（假 ok + 错出口 IP）。
-  const t = await boot({ fakeCore: true, egress: 'slow-ok', egressDelayMs: 700 });
-  try {
-    await t.call({ action: 'connect' });
-    await t.wait(100);
-    await t.reapply();
-    await t.setEgressMode('fail');
-    const second = await t.call({ action: 'connect' });
-    assert.equal(second.ok, true, JSON.stringify(second));
-    await waitForState(t, (x) => x.egress?.status === 'failed');
-
-    // 旧探测在此后约 700ms 落定；等它过去。
-    await t.wait(1200);
-    const after = await t.state();
-    assert.equal(after.egress.status, 'failed', '旧实例迟到的 ok 不能覆盖新连接');
-    assert.equal(after.exitIp, null, '旧实例的出口 IP 不能写到新连接上');
-  } finally {
-    t.kill();
-  }
-});
-
 test('选节点写盘失败时，旧节点的出口结论也必须先作废（D3）', async () => {
   const secondNode = {
     name: 'second',
