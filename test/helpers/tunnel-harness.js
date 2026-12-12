@@ -45,6 +45,12 @@ export async function boot({
   slowCheckMs = 0,
   // 直接写入 state.json 的原始文本（用于构造 BOM / 损坏状态）。
   rawState = null,
+  // 假代理 dispose 的耗时：用于复现「内核退出清理 vs 新连接」竞态（P3-1）。
+  proxyDisposeDelayMs = 0,
+  // 只延迟 config.yaml 的删除，用于复现 failFromCoreExit 第二个 token 守卫（P3-1）。
+  removeConfigDelayMs = 0,
+  // 延迟 state.json 临时文件的写入，用于复现 replace 写盘 × 热重载窗口（P2）。
+  stateWriteDelayMs = 0,
 } = {}) {
   seq += 1;
   const dir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-w' + seq + '-'));
@@ -69,6 +75,9 @@ export async function boot({
       nodeDelay,
       egressDelayMs,
       slowCheckMs,
+      proxyDisposeDelayMs,
+      removeConfigDelayMs,
+      stateWriteDelayMs,
     },
   });
 

@@ -9,6 +9,7 @@
 // 控制，因此不依赖真实外网，结果稳定。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { boot, demoNode } from './helpers/tunnel-harness.js';
 
@@ -375,5 +376,65 @@ test('手动测试失败后，迟到的后台成功不能把结论翻回 ok（C3
     const after = await t.state();
     assert.equal(after.egress.status, 'failed', '迟到的后台 ok 不能覆盖手动测试结论');
     assert.equal(after.exitIp, null);
+  } finally { t.kill(); }
+});
+
+
+test('内核退出清理与新连接竞态：旧清理不能删新 config 或清空新状态（P3-1）', async () => {
+  // failFromCoreExit 在 await proxyDispose()/removeConfig() 期间会让出事件循环。
+  // 用可注入的 dispose 延迟把这段拉长：内核崩溃后立刻断开+重连，旧的退出清理
+  // 恢复时若没有 token 复核，会把新连接刚写好的 config.yaml 删掉，甚至把新状态
+  // 写成 error。两个守卫（1712/1714）此前都没有用例。
+  const t = await boot({ fakeCore: true, egress: 'ok', proxyDisposeDelayMs: 1200 });
+  try {
+    const first = await t.call({ action: 'connect' });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    await waitForState(t, (x) => x.connected === true && x.egress?.status === 'ok');
+
+    await t.crashCore(); // failFromCoreExit 进入，卡在 1200ms 的 proxyDispose 上
+    const disc = await t.call({ action: 'disconnect' });
+    assert.equal(disc.ok, true);
+    const again = await t.call({ action: 'connect' });
+    assert.equal(again.ok, true, JSON.stringify(again));
+    const connected = await waitForState(t, (x) => x.connected === true && x.egress?.status === 'ok');
+    assert.ok(connected.port !== null);
+    assert.equal(existsSync(`${t.dir}/config.yaml`), true, '新连接已经写好 config.yaml');
+
+    await t.wait(1600); // 旧的 failFromCoreExit 此时恢复
+    const after = await t.state();
+    assert.equal(after.connected, true, '旧清理不能把新连接清掉');
+    assert.equal(after.phase, 'connected', '旧清理不能把新连接写成 error');
+    assert.ok(after.port !== null, '旧清理不能把新连接的端口置空');
+    assert.equal(after.lastError, null, '旧清理不能把新连接写成失败');
+    assert.equal(existsSync(`${t.dir}/config.yaml`), true, '旧清理不能删掉新连接的 config.yaml');
+  } finally { t.kill(); }
+});
+
+
+test('内核退出清理与新连接接管：旧清理不能把阶段写成 error（P3-1 第二守卫）', async () => {
+  // 把 removeConfig() 拉长到 800ms：failFromCoreExit 在 1714 的 token 检查之后
+  // 进入 removeConfig，期间用户点断开（generation 变化）。第二个 token 守卫若
+  // 不存在，旧清理会在恢复后把新状态写成 error。用轮询捕捉这段瞬时错误。
+  const t = await boot({ fakeCore: true, egress: 'ok', removeConfigDelayMs: 800 });
+  try {
+    await t.call({ action: 'connect' });
+    await waitForState(t, (x) => x.connected === true && x.egress?.status === 'ok');
+
+    await t.crashCore();
+    await t.wait(100); // 旧清理应已进入 removeConfig 延迟窗口
+
+    let discDone = false;
+    const disc = t.call({ action: 'disconnect' }).finally(() => { discDone = true; });
+    let sawError = false;
+    while (!discDone) {
+      const state = await t.state();
+      if (state.phase === 'error' || /mihomo 已退出/.test(state.lastError ?? '')) sawError = true;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    await disc;
+    const final = await t.state();
+    assert.equal(sawError, false, '接管之后旧清理不能把阶段写成 error');
+    assert.equal(final.phase, 'idle');
+    assert.equal(final.lastError, null);
   } finally { t.kill(); }
 });

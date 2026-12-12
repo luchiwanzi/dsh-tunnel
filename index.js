@@ -586,6 +586,9 @@ function saveState(options = {}) {
     if (epoch !== stateEpoch) throw new Error('插件已重新加载，本次状态写入已作废');
     if (!stateLoaded && !replace) throw new Error(STATE_NOT_LOADED_MESSAGE);
     await writeStateFile(serializeState());
+    // 写盘期间可能发生热重载：旧实例这次写盘即使成功，也不能把新实例的
+    // stateLoaded 守卫翻成 true（新实例可能正处在读盘失败的自救态，P2）。
+    if (epoch !== stateEpoch) throw new Error('插件已重新加载，本次状态写入已作废');
     // replace 写成功之后磁盘与内存一致了：后续的增量写盘要能放行，否则用户
     // 靠「删除订阅 / 重新导入」自救完，下一次点开关还是被拒绝，等于没救活。
     if (replace) stateLoaded = true;
@@ -874,8 +877,8 @@ async function dispatch(action, message) {
     return { ...result, state: publicState() };
   }
   if (action === 'test') {
-    const result = await testEgress();
-    return { ...result, state: publicState() };
+    // testEgress 已经返回 { ip, latencyMs, state }，不要再 publicState() 序列化一遍。
+    return testEgress();
   }
   if (action === 'setDirectHosts') {
     // 直连名单会写进 config.yaml；已连接时内核仍按旧配置跑，只改内存会让
@@ -1432,7 +1435,6 @@ async function connectInternal(epoch) {
     // reaches the settings page the connection has already failed and the user
     // has no way to tell which of two hundred nodes is the one to delete.
     const diagnosis = await diagnoseConfig(corePath, nodesInUse);
-    throwIfCancelled();
     // The check is interruptible now, so a Disconnect during it has to stop the
     // connect here. Without this the flow would carry on and start a core the
     // user has just asked to shut down.

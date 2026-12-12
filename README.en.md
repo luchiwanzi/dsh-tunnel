@@ -108,7 +108,7 @@ Disconnect first. If you want to keep your subscription configuration, back up t
 1. Open **Settings → Outbound Network** at the bottom of the sidebar.
 2. Paste a subscription URL and click **Save & parse**.
 3. Pick a node and click **Connect**. A background exit self-check runs right after connecting; anomalies show up in the same status area.
-4. Click **Test exit** to check the public IP (use it to re-check when the self-check fails).
+4. Click **Test exit** to check the public IP.
 5. Click **Disconnect** when you no longer need the proxy — this restores direct access and removes the proxy environment settings for later subprocesses.
 6. To have DSH connect on every start, tick **Auto-connect** below **Test exit** (off by default; only you change it).
 
@@ -144,7 +144,7 @@ When `GEOSITE,cn` coverage is incomplete, add entries under **Settings → Outbo
 | IP address | `192.168.1.5`, `2001:db8::1` | That address goes direct |
 | CIDR block | `10.20.30.0/24` | That block goes direct |
 
-Changes take effect on the next connection.
+Disconnect first before changing this list (while connected the core still runs the old configuration); changes take effect on the next connection.
 
 Deployers can also preset a fixed direct list through plugin configuration; it is merged with the entries from the UI (configured entries come first and are not overridden by the UI):
 
@@ -224,7 +224,7 @@ When upgrading from 1.1.4 or earlier, the old `.data/state.json` is copied to th
 - **Verification status is visible**: The settings page distinguishes "verified", "verification failed" and "using a custom core (unverified)" instead of showing the core as ready merely because the file exists.
 - **Subscription URL masking**: State returned to the front end never exposes tokens/passwords from the subscription link (embedded credentials are replaced with `***`).
 - **Certificate-check warnings**: Nodes that declare certificate verification disabled (`skip-cert-verify` / `allowInsecure`) are marked with a `!` badge in the node list, warning of a man-in-the-middle risk.
-- **Insecure nodes hidden by default**: By default `skip-cert-verify` nodes are hidden (certificate verification off means MITM sniffing risk). They stay in the subscription and simply do not participate in connecting. To use them, enable "Allow insecure nodes" in the settings page; the switch is reversible and needs no re-import.
+- **Insecure nodes hidden by default**: By default `skip-cert-verify` nodes are hidden (certificate verification off means MITM sniffing risk). They stay in the subscription and simply do not participate in connecting. To use them, enable "Allow insecure nodes" in the settings page; the switch is reversible and needs no re-import. Disconnect first before changing it.
 
 ## Core and platforms
 

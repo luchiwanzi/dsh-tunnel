@@ -5,7 +5,7 @@
 // 来说足够，且不会触发那层限制。
 import { parentPort, workerData } from 'node:worker_threads';
 import { Readable } from 'node:stream';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, promises as fsPromises } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,6 +16,30 @@ let egressMode = typeof workerData.egress === 'string' ? workerData.egress : 'ok
 const egressCounter = { value: 0 };
 
 process.env.DSH_TUNNEL_DATA_DIR = workerData.dir;
+
+// 测试注入点：只延迟 config.yaml 的删除，用于把 failFromCoreExit 的
+// removeConfig() 窗口拉长（P3-1 第二守卫的可复现性）。必须先于插件 import
+// 执行，否则 lib/mihomo.js 里的 `rm` 绑定已经取到原函数。
+if (Number(workerData.removeConfigDelayMs) > 0) {
+  const realRm = fsPromises.rm.bind(fsPromises);
+  fsPromises.rm = async (target, options) => {
+    if (String(target).endsWith('config.yaml')) {
+      await new Promise((resolve) => setTimeout(resolve, Number(workerData.removeConfigDelayMs)));
+    }
+    return realRm(target, options);
+  };
+}
+// 测试注入点：拉长 state.json 临时文件的 writeFile，用于复现「replace 写盘
+// 期间热重载 → 旧实例把新实例 stateLoaded 翻真」的窗口（P2）。
+if (Number(workerData.stateWriteDelayMs) > 0) {
+  const realWriteFile = fsPromises.writeFile.bind(fsPromises);
+  fsPromises.writeFile = async (target, data, options) => {
+    if (String(target).endsWith('.tmp')) {
+      await new Promise((resolve) => setTimeout(resolve, Number(workerData.stateWriteDelayMs)));
+    }
+    return realWriteFile(target, data, options);
+  };
+}
 
 if (fakeCore) {
   // 规则数据库：`DSH_TUNNEL_GEODATA_DIR` 是「运维自备」目录，只校验尺寸、
@@ -34,11 +58,16 @@ if (fakeCore) {
   const proxyRoot = mkdtempSync(path.join(os.tmpdir(), 'tunnel-proxy-'));
   const stubDir = path.join(proxyRoot, 'node_modules', '@deepseek-ai', 'dsh-http-proxy', 'lib');
   mkdirSync(stubDir, { recursive: true });
+  // proxy dispose 的延迟是测试注入点：failFromCoreExit 在 await dispose 处让出
+  // 事件循环，只有把这段拉长，才能稳定复现「内核退出清理 vs 新连接」的竞态。
+  const proxyDisposeDelayMs = Number(workerData.proxyDisposeDelayMs) || 0;
   writeFileSync(
     path.join(stubDir, 'index.js'),
     '// 由 test/helpers/worker-entry.js 运行时生成的替身：出口网络由 fetch 桩接管。\n'
       + 'export function installProxyFromEnvironment() {\n'
-      + '  return async function dispose() {};\n'
+      + '  return async function dispose() {'
+      + (proxyDisposeDelayMs > 0 ? `\n    await new Promise((resolve) => setTimeout(resolve, ${proxyDisposeDelayMs}));` : '')
+      + '\n  };\n'
       + '}\n',
   );
   mkdirSync(path.join(proxyRoot, 'host'), { recursive: true });

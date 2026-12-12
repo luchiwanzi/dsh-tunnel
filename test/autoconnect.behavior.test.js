@@ -684,3 +684,45 @@ test('state.json 读不出来时，setIpv6/setDirectHosts 必须拒绝写盘，�
     }
   } finally { t.kill(); }
 });
+
+
+test('replace 写盘期间重载：旧写盘不能把新实例的 stateLoaded 翻真（P2）', async () => {
+  // stateWriteDelayMs 把 state.json 临时文件的写拉开 800ms：import 的 replace
+  // 写盘还在飞时 reapply()，新实例 loadState 读到仍是坏的 state.json（失败，
+  // stateLoaded=false）。旧写盘完成后若不复核 epoch，会把 stateLoaded 置真，
+  // 后续任意增量写盘就会用新实例的空状态覆盖磁盘。
+  const t = await boot({ nodes: [demoNode], stateWriteDelayMs: 800 });
+  try {
+    await writeFile(t.stateFile, BROKEN_STATE);
+    const importPromise = t.call({
+      action: 'import',
+      content: [
+        'proxies:',
+        '  - name: imported',
+        '    type: ss',
+        '    server: 1.2.3.4',
+        '    port: 8388',
+        '    cipher: aes-128-gcm',
+        '    password: x',
+        '',
+      ].join('\n'),
+    });
+
+    await t.wait(200); // replace 写盘仍在延迟
+    await t.reapply(); // 新实例 loadState 失败
+    await t.wait(700); // 旧写盘恢复并落定
+
+    const failure = await t.state();
+    assert.equal(failure.phase, 'error', '前提：新实例读盘失败');
+    const imported = await importPromise;
+    assert.equal(imported.ok, false, '旧实例的写盘必须报「已作废」');
+    assert.match(imported.error?.message ?? '', /重新加载/);
+
+    const toggle = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(toggle.ok, false, 'stateLoaded 不能被陈旧 replace 写盘翻真');
+    assert.match(toggle.error?.message ?? '', /本地状态读取失败/);
+
+    const disk = JSON.parse(await readFile(t.stateFile, 'utf8'));
+    assert.deepEqual(disk.nodes.map((node) => node.name), ['imported'], '磁盘不能被空状态覆盖');
+  } finally { t.kill(); }
+});
