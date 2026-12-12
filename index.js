@@ -941,12 +941,19 @@ function enqueue(task) {
   return run;
 }
 
+/** 取消是流程状态，不是故障：统一带 code，HTTP 层原样透传给前端。 */
+function cancelledError(message = '连接已取消') {
+  const error = new Error(message);
+  error.code = 'tunnel-cancelled';
+  return error;
+}
+
 /** 连接流程每一步后调用：用户断开时立刻停手，不再拉起内核。 */
 function throwIfCancelled() {
   if (runtime.disposed) throw new Error('插件已卸载');
   // 只看 cancelRequested：connectAbort 会被 teardown 置 null，靠它判断
   // 会让取消之后的检查全部失效。
-  if (runtime.cancelRequested === true) throw new Error('连接已取消');
+  if (runtime.cancelRequested === true) throw cancelledError();
 }
 
 /**
@@ -1293,7 +1300,7 @@ function scheduleAutoConnect() {
  */
 async function connectInternal(epoch) {
   if (runtime.disposed) throw new Error('插件已卸载');
-  if (typeof epoch === 'number' && epoch !== runtime.userDisconnectEpoch) throw new Error('连接已取消');
+  if (typeof epoch === 'number' && epoch !== runtime.userDisconnectEpoch) throw cancelledError();
   if (runtime.connected) return publicState();
   if (runtime.proxyDispose !== null || runtime.coreHandle !== null) await teardownRuntime();
 
@@ -1503,12 +1510,19 @@ async function connectInternal(epoch) {
     const cancelled = runtime.cancelRequested === true;
     // 内核校验失败要让界面知道：coreAvailable 仍是 true（文件确实存在），
     // 但 coreVerified 置 false，避免设置页显示"内核已就绪"却连不上。
-    if (/内核完整性校验失败|内核完整性校验无法完成/.test(message)) {
+    if (!cancelled && /内核完整性校验失败|内核完整性校验无法完成/.test(message)) {
       runtime.coreVerified = false;
     }
     await teardownRuntime();
-    runtime.lastError = cancelled ? null : message;
-    setPhase(cancelled ? 'idle' : 'error');
+    if (cancelled) {
+      // 取消仍要从 HTTP 层返回 ok:false（调用方需要知道这次连接没成），但必须
+      // 带独立错误码：前端据 code 决定不弹红条，而不是把「取消」当故障。
+      runtime.lastError = null;
+      setPhase('idle');
+      throw cancelledError(message);
+    }
+    runtime.lastError = message;
+    setPhase('error');
     throw error;
   }
 }

@@ -98,6 +98,7 @@ test('断开之后，排队中的连接必须作废（不能偷偷连上）', as
     const firstResult = await first;
     assert.equal(firstResult.ok, false, '被断开的第一次连接必须结束');
     assert.match(firstResult.error?.message ?? '', /取消/, '第一次连接应被取消');
+    assert.equal(firstResult.error?.code, 'tunnel-cancelled', '取消必须带独立错误码，供前端区分故障');
 
     const queuedResult = await queued;
     assert.equal(queuedResult.ok, false);
@@ -106,6 +107,7 @@ test('断开之后，排队中的连接必须作废（不能偷偷连上）', as
       /取消/,
       '用户点过断开，排队中的连接必须以「已取消」结束',
     );
+    assert.equal(queuedResult.error?.code, 'tunnel-cancelled', '排队连接被取消也必须带独立错误码');
 
     const after = await t.state();
     assert.equal(after.connected, false, '用户点了断开，最终就不能是已连接');
@@ -165,6 +167,7 @@ test('连接失败之后，排队中的连接不能被误判为「已取消」',
       '用户没点断开，第二次连接必须真的去试，而不是报「已取消」',
     );
     assert.match(r2.error?.message ?? '', /内核/, '应当走到内核那一步才失败');
+    assert.notEqual(r2.error?.code, 'tunnel-cancelled', '没被取消的失败不能冒充取消');
   } finally { t.kill(); }
 });
 

@@ -381,8 +381,17 @@ window.__ModuleLoader__.load({
         body: JSON.stringify({ action, ...payload }),
       }).then(async (response) => {
         const data = await response.json().catch(() => null);
-        if (!response.ok) throw new Error(data?.error?.message || `HTTP ${response.status}`);
-        if (data === null || data.ok !== true) throw new Error(data?.error?.message || '请求失败');
+        if (!response.ok) {
+          const failure = new Error(data?.error?.message || `HTTP ${response.status}`);
+          // 保留后端错误码：取消（tunnel-cancelled）与真正的故障要分开处理。
+          failure.code = data?.error?.code;
+          throw failure;
+        }
+        if (data === null || data.ok !== true) {
+          const failure = new Error(data?.error?.message || '请求失败');
+          failure.code = data?.error?.code;
+          throw failure;
+        }
         return data;
       });
     }
@@ -568,7 +577,12 @@ window.__ModuleLoader__.load({
           if (data?.state) setSnapshot(data.state);
           return data;
         } catch (reason) {
-          setError(reason instanceof Error ? reason.message : String(reason));
+          // 用户取消不是操作失败：后端已把 phase 置 idle、lastError 清空，
+          // 前端只应保留「已断开」的绿色提示，不能再弹红色错误条。
+          const code = reason instanceof Error ? reason.code : undefined;
+          if (code !== 'tunnel-cancelled') {
+            setError(reason instanceof Error ? reason.message : String(reason));
+          }
           return null;
         } finally {
           // 只在 busy 仍等于自己时清：并发操作会各自 setBusy，后发先至的
@@ -609,16 +623,11 @@ window.__ModuleLoader__.load({
         const data = await perform('connect', () => request('connect'));
         if (!data) return;
         setNotice(t('connectedNotice'));
-        setBusy('test');
-        try {
-          const result = await request('test');
-          setSnapshot(result.state);
-          setNotice(`${t('exitResult')} ${result.ip}`);
-        } catch (reason) {
-          setError(reason instanceof Error ? reason.message : String(reason));
-        } finally {
-          setBusy('');
-        }
+        // 出口检测由后端在 connect 成功后的 startEgressProbe() 负责：前端不能再
+        // 额外 request('test')。两次检测会互相作废（testEgress 一进来就递增
+        // egressEpoch），外网请求翻倍（全失败时 6 次请求、最坏 60s），而且前端
+        // 的 test 会把 busy 置成「测试中」、失败时再弹一条与黄色降级提示矛盾的
+        // 红色「操作失败」。后端探测结果随下一次状态轮询进入本组件。
       }
 
       async function disconnect() {

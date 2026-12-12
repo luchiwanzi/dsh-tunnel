@@ -66,7 +66,7 @@ function baseState(overrides = {}) {
  * @param {(body: object, count: number) => object} stateFor 后端应答：请求体 + 第几次请求
  * @param {'zh'|'en'} [locale]
  */
-function mountSettings(stateFor, locale = 'zh') {
+function mountSettings(stateFor, locale = 'zh', respond = null) {
   const runtime = createRuntime();
   const requests = [];
   const module = factory.factory((id) => {
@@ -106,6 +106,8 @@ function mountSettings(stateFor, locale = 'zh') {
   globalThis.fetch = async (_url, init) => {
     const body = JSON.parse(String(init?.body ?? '{}'));
     requests.push(body);
+    // 需要精细控制单个 action 的时序/失败时，用 respond 直接回 response。
+    if (typeof respond === 'function') return respond(body, requests.length, requests);
     const state = stateFor(body, requests.length);
     return {
       ok: true,
@@ -334,6 +336,110 @@ test('首次 state 请求失败后给出重试入口，而不是永久停在骨�
     const after = textOf(harness.view.tree);
     assert.match(after, /未连接/, '重试成功后必须渲染正常页面');
     assert.doesNotMatch(after, /backend not ready/);
+  } finally {
+    harness.restore();
+  }
+});
+
+test('点一次「连接」只能触发一次出口检测：前端不能再额外发 test（P1）', async () => {
+  // 后端 connect 成功后会自己 startEgressProbe()；前端以前又发一次 test，
+  // 两个流程互相作废，外网请求翻倍，失败时红条与黄条同屏。
+  const harness = mountSettings((body) => {
+    if (body.action === 'connect') {
+      return baseState({ phase: 'connected', connected: true, port: 17900, egress: { status: 'checking', message: null, latencyMs: null } });
+    }
+    return baseState();
+  });
+  try {
+    await harness.view.flush();
+    const connect = findByText(harness.view.tree, '连接');
+    assert.ok(connect !== null, '未连接时必须能点连接');
+    connect.props.onClick();
+    await harness.view.flush();
+
+    const actions = harness.actions();
+    assert.ok(actions.includes('connect'), '必须发出 connect');
+    assert.equal(actions.filter((action) => action === 'test').length, 0, '前端不能再额外请求 test（出口检测由后端后台探测完成）');
+    assert.equal(
+      find(harness.view.tree, (node) => typeof node.props?.className === 'string' && node.props.className.includes('dshtunnel-alert error')),
+      null,
+      '正常连接不应出现红色错误条',
+    );
+  } finally {
+    harness.restore();
+  }
+});
+
+test('出口探测失败时只出现黄色降级提示，不出现红色「操作失败」（P1）', async () => {
+  const harness = mountSettings(null, 'zh', (body, _count, requests) => {
+    if (body.action === 'connect') {
+      return { ok: true, json: async () => ({ ok: true, state: baseState({ phase: 'connected', connected: true, port: 17900, egress: { status: 'checking', message: null, latencyMs: null } }) }) };
+    }
+    const wasConnected = requests.some((item) => item.action === 'connect');
+    const state = wasConnected
+      ? baseState({ phase: 'connected', connected: true, port: 17900, egress: { status: 'failed', message: '检测服务被拦截', latencyMs: null } })
+      : baseState();
+    return { ok: true, json: async () => ({ ok: true, state }) };
+  });
+  try {
+    await harness.view.flush();
+    findByText(harness.view.tree, '连接').props.onClick();
+    await harness.view.flush();
+    // 心跳把 egress=checking → failed 同步回来。
+    await harness.view.flush(2300);
+    const text = textOf(harness.view.tree);
+    assert.match(text, /出口检测未通过/, '失败要显示黄色警告条');
+    assert.doesNotMatch(text, /操作失败/, '后端探测失败不是前端操作失败，不能出红条');
+    assert.equal(
+      find(harness.view.tree, (node) => typeof node.props?.className === 'string' && node.props.className.includes('dshtunnel-alert error')),
+      null,
+      '不能出现红色错误条',
+    );
+  } finally {
+    harness.restore();
+  }
+});
+
+test('用户取消连接后不出现红色「操作失败」（P2）', async () => {
+  // 后端已经把取消判成 idle/lastError=null，界面却因为 connect 的 reject
+  // 弹红条「操作失败: 连接已取消」，同屏还有一条绿色的「已断开」。
+  let releaseConnect = null;
+  const harness = mountSettings(null, 'zh', (body, _count, requests) => {
+    const hasConnect = requests.some((item) => item.action === 'connect');
+    if (body.action === 'state') {
+      const phase = requests.some((item) => item.action === 'disconnect') ? 'idle' : (hasConnect ? 'starting' : 'idle');
+      return { ok: true, json: async () => ({ ok: true, state: baseState({ phase }) }) };
+    }
+    if (body.action === 'connect') {
+      return new Promise((resolve) => { releaseConnect = resolve; });
+    }
+    if (body.action === 'disconnect') {
+      return { ok: true, json: async () => ({ ok: true, state: baseState({ phase: 'idle' }) }) };
+    }
+    return { ok: true, json: async () => ({ ok: true, state: baseState() }) };
+  });
+  try {
+    await harness.view.flush();
+    findByText(harness.view.tree, '连接').props.onClick();
+    await harness.view.flush();
+    const cancel = findByText(harness.view.tree, '取消');
+    assert.ok(cancel !== null, '连接中必须能取消');
+    cancel.props.onClick();
+    await harness.view.flush();
+    // 后端对排队中的 connect 返回「已取消」——按新契约带 code:tunnel-cancelled。
+    releaseConnect({
+      ok: false,
+      json: async () => ({ ok: false, error: { code: 'tunnel-cancelled', message: '连接已取消' } }),
+    });
+    await harness.view.flush();
+
+    const text = textOf(harness.view.tree);
+    assert.doesNotMatch(text, /操作失败/, '取消不是故障，不能弹红色错误条');
+    assert.equal(
+      find(harness.view.tree, (node) => typeof node.props?.className === 'string' && node.props.className.includes('dshtunnel-alert error')),
+      null,
+      '取消后页面不能有红色错误条',
+    );
   } finally {
     harness.restore();
   }
