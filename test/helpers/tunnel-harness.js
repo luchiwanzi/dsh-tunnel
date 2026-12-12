@@ -51,6 +51,8 @@ export async function boot({
   removeConfigDelayMs = 0,
   // 延迟 state.json 临时文件的写入，用于复现 replace 写盘 × 热重载窗口（P2）。
   stateWriteDelayMs = 0,
+  // 假装运维目录里没有 GeoSite/GeoIP：走 mihomo 的「外部目录缺失」分支（A2）。
+  missingGeodata = false,
 } = {}) {
   seq += 1;
   const dir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-w' + seq + '-'));
@@ -78,6 +80,7 @@ export async function boot({
       proxyDisposeDelayMs,
       removeConfigDelayMs,
       stateWriteDelayMs,
+      missingGeodata,
     },
   });
 

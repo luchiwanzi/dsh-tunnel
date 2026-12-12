@@ -47,8 +47,10 @@ if (fakeCore) {
   // 不用联网，也不依赖本机 ~/.dsh/tunnel。
   const dummy = Buffer.alloc(1_100_000, 0);
   mkdirSync(workerData.dir, { recursive: true });
-  writeFileSync(path.join(workerData.dir, 'GeoSite.dat'), dummy);
-  writeFileSync(path.join(workerData.dir, 'GeoIP.dat'), dummy);
+  if (workerData.missingGeodata !== true) {
+    writeFileSync(path.join(workerData.dir, 'GeoSite.dat'), dummy);
+    writeFileSync(path.join(workerData.dir, 'GeoIP.dat'), dummy);
+  }
   process.env.DSH_TUNNEL_GEODATA_DIR = workerData.dir;
 
   // 插件通过 process.argv[1] 的上级目录找 @deepseek-ai/dsh-http-proxy（DSH

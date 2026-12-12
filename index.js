@@ -433,7 +433,7 @@ export function apply(ctx, config = {}) {
             const result = await testEgress();
             return { ok: true, message: `出口 IP：${result.ip}（${result.latencyMs} ms）` };
           }
-          throw new Error('action 必须是 status、subscribe、connect、disconnect、select 或 test');
+          throw new Error('action 必须是 status、subscribe、import、connect、disconnect、select 或 test');
         },
       }),
     'tunnel: agent tool',
@@ -806,12 +806,16 @@ function statusMessage() {
   const inventory = preview === '' ? '' : `；节点：${preview}${more}`;
   if (runtime.connected) {
     const exit = runtime.exitIp ? `，出口 IP ${runtime.exitIp}` : '';
+    // 探测中/分流回退这类「连接成功但有保留」的事实必须进状态行：智能体唯一
+    // 的状态入口就是它，只写状态页的 warnings 等于对 agent 不可见（A2/C6）。
+    const probe = runtime.egress.status === 'checking' ? '，正在检测出口' : '';
+    const caveat = runtime.lastError ? `；${runtime.lastError}` : '';
     // 出口检测失败时把结论带进状态行：智能体工具与状态页读的是同一份文本，
     // 只说「已连接」会让一次「绿灯但打不开网页」的连接一直挂着。
     if (runtime.egress.status === 'failed' && runtime.egress.message !== null) {
-      return `已连接${location}（本地端口 ${runtime.port}），但出口检测失败：${runtime.egress.message}${inventory}`;
+      return `已连接${location}（本地端口 ${runtime.port}），但出口检测失败：${runtime.egress.message}${caveat}${inventory}`;
     }
-    return `已连接${location}（本地端口 ${runtime.port}${exit}）${inventory}`;
+    return `已连接${location}（本地端口 ${runtime.port}${exit}${probe}）${caveat}${inventory}`;
   }
   if (runtime.phase === 'error' && runtime.lastError) return `未连接：${runtime.lastError}${inventory}`;
   return usable.length > 0
@@ -1170,6 +1174,10 @@ async function importSubscription(rawContent) {
 }
 
 async function applySubscription(result, options) {
+  // 写盘失败时内存必须回到旧订阅：否则回包报失败、界面下一秒心跳却显示新
+  // 订阅，而且之后任意一次成功写盘会把「失败」的导入悄悄落盘（A3）。
+  // 浅拷贝足够：下面赋值的数组字段都是整体替换，不会改到旧引用。
+  const previous = { ...state };
   state.subscriptionUrl = options.url;
   state.nodes = result.nodes;
   state.hosts = result.hosts ?? {};
@@ -1184,7 +1192,13 @@ async function applySubscription(result, options) {
   runtime.lastError = null;
   // 完整的新订阅数据：写的就是刚刚解析出来的全部内容，不依赖读没读出来磁盘。
   // 这也是「state.json 损坏」之后用户能自救的路径之一，必须放行。
-  await saveState({ replace: true });
+  try {
+    await saveState({ replace: true });
+  } catch (error) {
+    // 回滚内存，失败的回包与「已生效」不能同时成立。
+    state = previous;
+    throw error;
+  }
   // 自救之后别再停在「读取失败」上：数据已经是可用的了。
   if (runtime.phase === 'error') setPhase('idle');
   return publicState();
@@ -1192,6 +1206,7 @@ async function applySubscription(result, options) {
 
 async function clearSubscription() {
   if (runtime.connected) throw new Error('请先断开连接，再删除订阅');
+  const previous = state;
   state = {
     subscriptionUrl: '',
     nodes: [],
@@ -1215,7 +1230,13 @@ async function clearSubscription() {
   await removeConfig();
   // 用户明确要「清空」，落盘的就是清空后的完整状态：放行。
   // 读不出来磁盘时它同样可用 —— 否则用户被损坏的 state.json 锁死，连删订阅都做不到。
-  await saveState({ replace: true });
+  try {
+    await saveState({ replace: true });
+  } catch (error) {
+    // 写盘失败就恢复旧状态：不能报失败却已经把订阅从内存里删掉。
+    state = previous;
+    throw error;
+  }
   // 清空也是一次自救：磁盘已经能写、状态已经可用，不该继续显示「读取失败」。
   if (runtime.phase === 'error') setPhase('idle');
   return publicState();
@@ -1447,7 +1468,14 @@ async function connectInternal(epoch) {
     // 清理结果先落盘：后面 resolve / buildConfig 失败或用户取消时，旧提示
     // 不能因为"没走到成功路径"而复活。
     const warningsAfterCleanup = state.warnings.join('\n');
-    if (warningsAfterCleanup !== warningsBefore) await saveState();
+    if (warningsAfterCleanup !== warningsBefore) {
+      // 提示文案只是提示：写不进磁盘不能把整次连接拖失败（A4）。内存里的
+      // warnings 仍然有效，界面/智能体本轮能看到；下次成功写盘会再落盘。
+      await saveState().catch((error) => {
+        const logger = hostContext?.logger;
+        if (logger && typeof logger.warn === 'function') logger.warn('tunnel: 连接提示保存失败（不影响连接）：' + errorMessage(error));
+      });
+    }
     const { hosts, pinned } = await resolveProxyServers(nodesInUse, state.hosts);
     throwIfCancelled(instanceEpoch);
     const { text, group, droppedEncryption } = buildConfig(nodesInUse, {
@@ -1472,7 +1500,12 @@ async function connectInternal(epoch) {
       state.warnings = addConnectWarning(state.warnings, note);
     }
     // 追加了丢弃提示才需要再落一次盘。
-    if (state.warnings.join('\n') !== warningsAfterCleanup) await saveState();
+    if (state.warnings.join('\n') !== warningsAfterCleanup) {
+      await saveState().catch((error) => {
+        const logger = hostContext?.logger;
+        if (logger && typeof logger.warn === 'function') logger.warn('tunnel: 连接提示保存失败（不影响连接）：' + errorMessage(error));
+      });
+    }
     await writeConfig(text);
     const pinNote = describePinned(pinned);
     if (pinNote !== '') {
