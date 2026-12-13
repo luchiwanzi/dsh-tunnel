@@ -15,16 +15,19 @@ window.__ModuleLoader__.load({
       statusIdle: 'Not connected',
       statusDownloading: 'Preparing core…',
       statusPreparing: 'Preparing…',
-      statusPreparingFirst: 'Preparing… the first connection downloads the routing database, about 30–60s.',
-      statusStartingFirst: 'Starting core… the first connection takes about 30–60s.',
+      statusPreparingFirst: 'Preparing… the first connection downloads the routing database, about 1–2 minutes.',
+      statusStartingFirst: 'Starting core… the first connection takes about 1–2 minutes.',
       statusStarting: 'Starting core…',
       statusConnected: 'Connected',
+      statusConnectedDegraded: 'Connected, but the exit is unreachable',
       statusStopping: 'Disconnecting…',
       statusError: 'Needs attention',
       badgeOn: 'On',
       badgeOff: 'Off',
       badgeBusy: 'Working',
       badgeError: 'Error',
+      badgeEgressFailed: 'Exit failing',
+      egressWarningTitle: 'Exit check failed',
       connection: 'Connection',
       connect: 'Connect',
       disconnect: 'Disconnect',
@@ -90,6 +93,7 @@ window.__ModuleLoader__.load({
       noticeTitle: 'Done',
       dismiss: 'Dismiss',
       loading: 'Reading tunnel state…',
+      retry: 'Retry',
       clearNeedsDisconnect: 'Disconnect before removing the subscription.',
       updateNeedsDisconnect: 'Disconnect before updating the subscription.',
       startHint: 'Add a subscription, then connect.',
@@ -120,6 +124,11 @@ window.__ModuleLoader__.load({
       directSaved: 'Direct list updated.',
       directNeedsDisconnect: 'Disconnect before changing the direct list.',
       directNote: 'Changes apply on the next connection.',
+      autoConnect: 'Auto-connect',
+      autoConnectHint: 'When on, DSH reconnects with the selected node every time it starts. This switch is yours alone: connecting or disconnecting does not change it.',
+      autoConnectOn: 'Auto-connect enabled. DSH will connect on the next start.',
+      autoConnectOff: 'Auto-connect disabled. DSH will start disconnected next time.',
+      autoConnectNote: 'Off by default. When on, DSH connects automatically at every start; connecting or disconnecting now does not change this switch.',
     };
 
     const zh = {
@@ -129,16 +138,19 @@ window.__ModuleLoader__.load({
       statusIdle: '未连接',
       statusDownloading: '正在准备内核…',
       statusPreparing: '正在准备…',
-      statusPreparingFirst: '正在准备…首次连接需下载分流数据库，约 30～60 秒。',
-      statusStartingFirst: '正在启动内核…首次连接约需 30～60 秒。',
+      statusPreparingFirst: '正在准备…首次连接需下载分流数据库，约 1～2 分钟。',
+      statusStartingFirst: '正在启动内核…首次连接约需 1～2 分钟。',
       statusStarting: '正在启动内核…',
       statusConnected: '已连接',
+      statusConnectedDegraded: '已连接，但出口不通',
       statusStopping: '正在断开…',
       statusError: '需要处理',
       badgeOn: '已开启',
       badgeOff: '未开启',
       badgeBusy: '处理中',
       badgeError: '异常',
+      badgeEgressFailed: '出口异常',
+      egressWarningTitle: '出口检测未通过',
       connection: '连接状态',
       connect: '连接',
       disconnect: '断开',
@@ -201,6 +213,7 @@ window.__ModuleLoader__.load({
       noticeTitle: '完成',
       dismiss: '关闭',
       loading: '正在读取隧道状态…',
+      retry: '重试',
       clearNeedsDisconnect: '请先断开连接，再删除订阅。',
       updateNeedsDisconnect: '请先断开连接，再更新订阅。',
       startHint: '添加订阅后即可连接。',
@@ -234,6 +247,11 @@ window.__ModuleLoader__.load({
       directSaved: '直连名单已更新。',
       directNeedsDisconnect: '请先断开连接，再修改直连名单。',
       directNote: '下次连接时生效。',
+      autoConnect: '自动连接',
+      autoConnectHint: '开启后，每次打开 DSH 都会用当前节点自动连接。这个开关只由你手动控制，连接或断开都不会改变它。',
+      autoConnectOn: '已开启自动连接，下次打开 DSH 会自动连接。',
+      autoConnectOff: '已关闭自动连接，下次打开 DSH 为未连接状态。',
+      autoConnectNote: '默认关闭。开启后每次打开 DSH 都会自动连接；手动连接或断开不会改变这个开关。',
     };
 
     const CSS = `
@@ -252,22 +270,33 @@ window.__ModuleLoader__.load({
 .dshtunnel-badge.busy .dshtunnel-dot{background:var(--dsw-alias-state-warn-primary);animation:dshtunnel-pulse 1.2s ease-in-out infinite}
 .dshtunnel-badge.error{color:var(--dsw-alias-state-error-primary);border-color:var(--dsw-alias-state-error-primary)}
 .dshtunnel-badge.error .dshtunnel-dot{background:var(--dsw-alias-state-error-primary)}
+.dshtunnel-badge.warn{color:var(--dsw-alias-state-warn-primary);border-color:var(--dsw-alias-state-warn-primary)}
+.dshtunnel-badge.warn .dshtunnel-dot{background:var(--dsw-alias-state-warn-primary)}
 @keyframes dshtunnel-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}
 .dshtunnel-card{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:14px;padding:18px;margin-top:14px}
-.dshtunnel-hero{display:flex;gap:18px;align-items:stretch;justify-content:space-between;background:var(--dsw-alias-bg-layer-1)}
-.dshtunnel-hero-copy{min-width:0;flex:1}
+.dshtunnel-hero{display:flex;flex-wrap:wrap;gap:18px;align-items:stretch;justify-content:space-between;background:var(--dsw-alias-bg-layer-1)}
+.dshtunnel-hero-copy{min-width:0;flex:1 1 260px}
+.dshtunnel-hero-copy .dshtunnel-eyebrow{white-space:nowrap}
 .dshtunnel-eyebrow{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--dsw-alias-label-secondary)}
-.dshtunnel-hero-line{display:flex;align-items:center;gap:9px;margin-top:7px;font-size:18px;font-weight:650;letter-spacing:-.01em}
+.dshtunnel-hero-line{display:flex;align-items:flex-start;gap:9px;margin-top:7px;font-size:18px;font-weight:650;letter-spacing:-.01em;overflow-wrap:anywhere}
+.dshtunnel-hero-line .dshtunnel-orb{margin-top:7px}
 .dshtunnel-orb{width:10px;height:10px;border-radius:50%;background:var(--dsw-alias-state-idle-primary);flex:none}
 .dshtunnel-orb.on{background:var(--dsw-alias-state-success-primary)}
 .dshtunnel-orb.busy{background:var(--dsw-alias-state-warn-primary);animation:dshtunnel-pulse 1.2s ease-in-out infinite}
 .dshtunnel-orb.error{background:var(--dsw-alias-state-error-primary)}
+.dshtunnel-orb.warn{background:var(--dsw-alias-state-warn-primary)}
 .dshtunnel-muted{margin:6px 0 0;color:var(--dsw-alias-label-secondary)}
 .dshtunnel-facts{display:flex;flex-wrap:wrap;gap:8px 22px;margin-top:16px}
 .dshtunnel-fact{min-width:110px}
 .dshtunnel-fact-label{font-size:11px;color:var(--dsw-alias-label-secondary);margin-bottom:2px}
 .dshtunnel-fact-value{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px}
-.dshtunnel-hero-actions{display:flex;flex-direction:column;justify-content:center;gap:8px;min-width:132px}
+.dshtunnel-hero-actions{display:flex;flex-direction:column;justify-content:center;gap:8px;width:132px;flex:none}
+.dshtunnel-hero-actions .dshtunnel-btn{width:100%}
+.dshtunnel-autoconnect{display:flex;align-items:center;justify-content:center;gap:6px;cursor:pointer;font-size:12px;color:var(--dsw-alias-label-primary);user-select:none;white-space:nowrap}
+.dshtunnel-autoconnect input{width:14px;height:14px;flex:none;accent-color:var(--dsw-alias-brand-primary);cursor:pointer;margin:0}
+.dshtunnel-autoconnect input:disabled{cursor:not-allowed;opacity:.55}
+.dshtunnel-autoconnect-label{font-weight:600}
+.dshtunnel-autoconnect-note{flex:0 0 100%;margin:0;padding-top:12px;border-top:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary);font-size:11px;line-height:1.5}
 .dshtunnel-btn{appearance:none;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);height:36px;padding:0 14px;border-radius:10px;font:inherit;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;transition:background .15s ease,border-color .15s ease,opacity .15s ease}
 .dshtunnel-btn:hover:not(:disabled){background:var(--dsw-alias-bg-overlay)}
 .dshtunnel-btn:disabled{opacity:1;cursor:not-allowed;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2)}
@@ -318,6 +347,7 @@ window.__ModuleLoader__.load({
 .dshtunnel-alert{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border-radius:10px;margin-top:12px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);font-size:12px}
 .dshtunnel-alert.error{border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-state-error-primary)}
 .dshtunnel-alert.notice{border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}
+.dshtunnel-alert.warn{border-color:var(--dsw-alias-state-warn-primary);color:var(--dsw-alias-state-warn-primary)}
 .dshtunnel-alert span{flex:1;min-width:0;overflow-wrap:anywhere}
 .dshtunnel-alert button{appearance:none;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;opacity:.7;padding:0}
 .dshtunnel-scope{display:flex;gap:12px;margin-top:18px;padding:14px 4px 0;border-top:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary);font-size:12px}
@@ -331,9 +361,12 @@ window.__ModuleLoader__.load({
 .dshtunnel-switch input{width:15px;height:15px;accent-color:var(--dsw-alias-brand-primary);cursor:pointer}
 .dshtunnel-switch-label{font-weight:600}
 @media (max-width:640px){
-  .dshtunnel-hero{flex-direction:column}
-  .dshtunnel-hero-actions{flex-direction:row;min-width:0}
-  .dshtunnel-hero-actions .dshtunnel-btn{flex:1}
+  .dshtunnel-hero{flex-direction:column;align-items:stretch}
+  /* 纵向布局里 flex:1 是「纵向拉伸」，会把文案区撑满整张卡片、把按钮挤到底部。 */
+  .dshtunnel-hero-copy{flex:none}
+  .dshtunnel-hero-actions{flex-direction:row;flex-wrap:wrap;width:100%;flex:none;gap:8px}
+  .dshtunnel-hero-actions .dshtunnel-btn{flex:1 1 0;width:auto;min-width:0;padding:0 8px}
+  .dshtunnel-autoconnect{flex:1 1 100%;justify-content:flex-start;order:3}
   .dshtunnel-inputrow{flex-direction:column;align-items:stretch}
   .dshtunnel-inputrow .dshtunnel-btn{width:100%}
   .dshtunnel-facts{gap:10px 16px}
@@ -348,8 +381,17 @@ window.__ModuleLoader__.load({
         body: JSON.stringify({ action, ...payload }),
       }).then(async (response) => {
         const data = await response.json().catch(() => null);
-        if (!response.ok) throw new Error(data?.error?.message || `HTTP ${response.status}`);
-        if (data === null || data.ok !== true) throw new Error(data?.error?.message || '请求失败');
+        if (!response.ok) {
+          const failure = new Error(data?.error?.message || `HTTP ${response.status}`);
+          // 保留后端错误码：取消（tunnel-cancelled）与真正的故障要分开处理。
+          failure.code = data?.error?.code;
+          throw failure;
+        }
+        if (data === null || data.ok !== true) {
+          const failure = new Error(data?.error?.message || '请求失败');
+          failure.code = data?.error?.code;
+          throw failure;
+        }
         return data;
       });
     }
@@ -407,6 +449,9 @@ window.__ModuleLoader__.load({
       const [filter, setFilter] = useState('');
       const [delays, setDelays] = useState({});
       const [directDraft, setDirectDraft] = useState('');
+      // 出口失败横幅的关闭状态：记住被关掉的那条 message，探测结果变化后
+      // （message 变了）重新出现；连接恢复后清空。
+      const [dismissedEgress, setDismissedEgress] = useState('');
       const getLocale = props.locale?.get;
       const subscribeLocale = props.locale?.subscribe;
       const [activeLocale, setActiveLocale] = useState(() => getLocale?.().active ?? 'zh');
@@ -439,18 +484,37 @@ window.__ModuleLoader__.load({
         };
       }, []);
 
+      const phase = snapshot?.phase || 'idle';
+      const connected = snapshot?.connected === true;
+      // 连接建立后后端会补一次出口探测：内核和代理组就绪不代表节点真的能
+      // 把流量带出去（IPv6 字面量节点 + 未开 IPv6 就是「绿灯但全 502」）。
+      // 失败不改变 connected，只把界面从「已连接」降级成「出口异常」。
+      const egress = snapshot?.egress || {};
+      const egressFailed = connected && egress.status === 'failed';
+      const egressChecking = connected && egress.status === 'checking';
       useEffect(() => {
-        if (busy !== 'connect' && busy !== 'disconnect') return;
+        // 连接/探测恢复后清空关闭状态：下一次失败即使文案相同也要重新出现。
+        if (!egressFailed) setDismissedEgress('');
+      }, [egressFailed]);
+      // 自动连接是**后端**发起的：busy 一直是空的，但后端确实在 preparing /
+      // downloading / starting。只看 busy 决定要不要轮询，会让设置页停在打开
+      // 那一刻的进度文案上 —— 首次连接要 1~2 分钟，用户会以为卡死。
+      const backendConnecting = phase === 'preparing' || phase === 'downloading' || phase === 'starting';
+
+      useEffect(() => {
+        // 页面必须能发现「后端自己变了」：agent 调用 connect/disconnect、内核崩溃、
+        // 自动连接在 1.2s 延迟窗口内完成 —— 这些都不会改变本组件的 busy，也不能
+        // 指望上一份快照里已经出现 preparing。所以始终保留心跳；忙态/探测中加快。
+        const fast = busy === 'connect' || busy === 'disconnect' || backendConnecting || egressChecking;
+        const intervalMs = fast ? 700 : 2000;
         const timer = setInterval(() => {
           request('state')
             .then((data) => setSnapshot(data.state))
             .catch(() => {});
-        }, 700);
+        }, intervalMs);
         return () => clearInterval(timer);
-      }, [busy]);
+      }, [busy, backendConnecting, egressChecking]);
 
-      const phase = snapshot?.phase || 'idle';
-      const connected = snapshot?.connected === true;
       const working = busy !== '';
       // The first connect provisions the routing databases (tens of megabytes)
       // before the core can start, so it legitimately sits in `preparing` for a
@@ -459,7 +523,9 @@ window.__ModuleLoader__.load({
       const firstRun = snapshot?.geodataReady === false;
       const status =
         connected
-          ? t('statusConnected')
+          ? egressFailed
+            ? t('statusConnectedDegraded')
+            : t('statusConnected')
           : phase === 'error'
             ? t('statusError')
             : phase === 'downloading'
@@ -476,14 +542,24 @@ window.__ModuleLoader__.load({
                     ? t('statusStopping')
                     : t('statusIdle');
       const tone = connected
-        ? 'on'
+        ? egressFailed
+          ? 'warn'
+          : 'on'
         : phase === 'error'
           ? 'error'
           : ['downloading', 'preparing', 'starting', 'stopping'].includes(phase)
             ? 'busy'
             : 'off';
       const badge =
-        connected ? t('badgeOn') : phase === 'error' ? t('badgeError') : tone === 'busy' ? t('badgeBusy') : t('badgeOff');
+        connected
+          ? egressFailed
+            ? t('badgeEgressFailed')
+            : t('badgeOn')
+          : phase === 'error'
+            ? t('badgeError')
+            : tone === 'busy'
+              ? t('badgeBusy')
+              : t('badgeOff');
 
       const nodes = snapshot?.nodes || [];
       const visibleNodes = useMemo(() => {
@@ -501,7 +577,12 @@ window.__ModuleLoader__.load({
           if (data?.state) setSnapshot(data.state);
           return data;
         } catch (reason) {
-          setError(reason instanceof Error ? reason.message : String(reason));
+          // 用户取消不是操作失败：后端已把 phase 置 idle、lastError 清空，
+          // 前端只应保留「已断开」的绿色提示，不能再弹红色错误条。
+          const code = reason instanceof Error ? reason.code : undefined;
+          if (code !== 'tunnel-cancelled') {
+            setError(reason instanceof Error ? reason.message : String(reason));
+          }
           return null;
         } finally {
           // 只在 busy 仍等于自己时清：并发操作会各自 setBusy，后发先至的
@@ -542,16 +623,11 @@ window.__ModuleLoader__.load({
         const data = await perform('connect', () => request('connect'));
         if (!data) return;
         setNotice(t('connectedNotice'));
-        setBusy('test');
-        try {
-          const result = await request('test');
-          setSnapshot(result.state);
-          setNotice(`${t('exitResult')} ${result.ip}`);
-        } catch (reason) {
-          setError(reason instanceof Error ? reason.message : String(reason));
-        } finally {
-          setBusy('');
-        }
+        // 出口检测由后端在 connect 成功后的 startEgressProbe() 负责：前端不能再
+        // 额外 request('test')。两次检测会互相作废（testEgress 一进来就递增
+        // egressEpoch），外网请求翻倍（全失败时 6 次请求、最坏 60s），而且前端
+        // 的 test 会把 busy 置成「测试中」、失败时再弹一条与黄色降级提示矛盾的
+        // 红色「操作失败」。后端探测结果随下一次状态轮询进入本组件。
       }
 
       async function disconnect() {
@@ -657,6 +733,11 @@ window.__ModuleLoader__.load({
         if (data) setNotice(next ? t('ipv6On') : t('ipv6Off'));
       }
 
+      async function toggleAutoConnect(next) {
+        const data = await perform('autoConnect', () => request('setAutoConnect', { autoConnect: next }));
+        if (data) setNotice(next ? t('autoConnectOn') : t('autoConnectOff'));
+      }
+
       async function toggleAllowInsecure(next) {
         if (connected) {
           setError(t('updateNeedsDisconnect'));
@@ -679,10 +760,31 @@ window.__ModuleLoader__.load({
         return `${value} ms`;
       }
 
+      // 首次 state 失败时不要只剩一句错误：后端可能只是还没起来/瞬时失败，
+      // 给一个重试入口，用户不必关掉设置页再打开。
+      async function reloadSnapshot() {
+        setError('');
+        try {
+          const data = await request('state');
+          setSnapshot(data.state);
+        } catch (reason) {
+          setError(reason instanceof Error ? reason.message : String(reason));
+        }
+      }
+
       const shell = (children) => h('div', { className: 'dshtunnel-root' }, h('style', { key: 'style' }, CSS), children);
 
       if (snapshot === null) {
-        return shell(h('div', { className: 'dshtunnel-loading' }, error || t('loading')));
+        return shell(
+          h(
+            'div',
+            { className: 'dshtunnel-loading' },
+            h('span', null, error || t('loading')),
+            error
+              ? h('button', { type: 'button', className: 'dshtunnel-btn', onClick: reloadSnapshot }, t('retry'))
+              : null,
+          ),
+        );
       }
 
       const userinfo = snapshot.subscription.userinfo;
@@ -737,11 +839,18 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'dshtunnel-hero-actions' },
-            (connected || busy === 'connect')
+            // 自动连接进行中 connected 还是 false、busy 也是空的，但后端已经
+            // 支持取消（disconnect 会递增断开代号，随时能中止这次连接）。
+            // 这里不给「取消」入口，用户就只能再点一次「连接」去排队等它跑完。
+            (connected || busy === 'connect' || backendConnecting)
               ? h(
                   'button',
                   { type: 'button', className: 'dshtunnel-btn danger', disabled: false, onClick: disconnect },
-                  busy === 'connect' ? t('cancel') : (busy === 'disconnect' ? t('stopping') : t('disconnect')),
+                  busy === 'disconnect'
+                    ? t('stopping')
+                    : busy === 'connect' || backendConnecting
+                      ? t('cancel')
+                      : t('disconnect'),
                 )
               : h(
                   'button',
@@ -758,8 +867,54 @@ window.__ModuleLoader__.load({
               { type: 'button', className: 'dshtunnel-btn', disabled: working || !connected, onClick: testExit },
               busy === 'test' ? t('testingExit') : t('testExit'),
             ),
+            // 自动连接开关：只由用户手动控制，连接/断开都不会改写它。
+            // 放在测试出口下面，因为它是「要不要连」这件事，不是订阅配置。
+            h(
+              'label',
+              {
+                className: 'dshtunnel-autoconnect',
+                key: 'auto-connect',
+                title: t('autoConnectHint'),
+              },
+              h('input', {
+                type: 'checkbox',
+                checked: snapshot.subscription.autoConnect === true,
+                // 没有可用节点时后端 scheduleAutoConnect 会直接跳过；但已经勾上
+                // 的用户必须还能关掉（否则删订阅后 autoConnect=true 会变成
+                // 勾着且点不动的死开关）。只有「关着且无节点」才禁用。
+                disabled: working || ((snapshot.subscription.nodeCount ?? 0) === 0 && snapshot.subscription.autoConnect !== true),
+                onChange: (event) => toggleAutoConnect(event.target.checked),
+                'aria-label': t('autoConnect'),
+              }),
+              h('span', { className: 'dshtunnel-autoconnect-label' }, t('autoConnect')),
+            ),
           ),
+          // 说明文字放在整张卡片底部、横跨整行：塞进上面那列会把按钮一起
+          // 撑宽（列宽由最宽的子元素决定），用户看到的就是两个巨大的按钮。
+          h('p', { className: 'dshtunnel-autoconnect-note' }, t('autoConnectNote')),
         ),
+
+        // 已连接但出口检测失败：连接状态保留（内核确实起来了），但必须让用户
+        // 看到「流量可能出不去」。自动连接场景下用户不在设置页，这条提示是
+        // 他打开设置页后唯一能发现「绿灯但打不开网页」的地方。
+        // 允许关闭：文案本身就说「可忽略本提示」，不能给一个关不掉、又必然
+        // 无法通过「测试出口」消除的黄条。
+        egressFailed && dismissedEgress !== (egress.message ?? '')
+          ? h(
+              'div',
+              { className: 'dshtunnel-alert warn', key: 'egress' },
+              h('span', null, h('b', null, `${t('egressWarningTitle')}: `), egress.message),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  onClick: () => setDismissedEgress(egress.message ?? ''),
+                  'aria-label': t('dismiss'),
+                },
+                '×',
+              ),
+            )
+          : null,
 
         error
           ? h(

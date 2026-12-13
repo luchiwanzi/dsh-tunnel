@@ -93,21 +93,24 @@ Disconnect first. If you want to keep your subscription configuration, back up t
 - **Subscription import**: Clash / mihomo YAML subscriptions, Base64-encoded or plaintext node-link lists, and v2rayN single-node links (`vless://`, `vmess://`, `ss://`, `trojan://`, …).
 - **Node switching**: Pick a node and connect or disconnect from the settings page.
 - **Exit check**: Verify the current public egress IP.
+- **Post-connect exit self-check**: After a successful connect, one exit-IP request is made in the background through the proxy (same path as **Test exit**). On failure the status line and badge drop from "Connected" to "Exit failing" with an actionable reason (node unreachable / IPv6 off / check service blocked), **without turning the established connection into a failure**; the result lives in memory only and is never written to `state.json`. This closes the "shows connected, nothing actually loads" hole, especially with auto-connect when the user is not on the settings page.
 - **DSH-scoped proxying**: After connecting, applies a DSH process-level HTTP proxy policy used by model requests, `web_search` / `web_fetch`, MCP, and subprocesses spawned later.
 - **Local-only listener**: The HTTP/SOCKS mixed proxy binds only to `127.0.0.1` on a random port; the management API reuses the existing DSH web service.
 - **IPv6-only node support**: Before connecting, each proxy server's hostname is resolved; nodes that resolve to an IPv6 address only are pinned into `hosts` so IPv6-only nodes (AAAA record only) can still connect. Nodes with an IPv4 answer, or that fail to resolve, keep their normal resolution path — connection is never blocked.
 - **IPv6 switch (off by default)**: A node whose `server` is an IPv6 literal (e.g. `[2001:db8::1]`) cannot be dialled while `ipv6` is off. Enable **IPv6** on the settings page for those nodes. It is global: turning it on also enables AAAA resolution for ordinary domains, so only enable it when your network can reach IPv6.
 - **Domestic-direct split routing**: Traffic matching `GEOSITE,cn` and `GEOIP,CN` goes direct; only the rest uses the selected node. The rule databases (`GeoSite.dat` / `GeoIP.dat`, ~27 MB) are downloaded and SHA256-verified on first connect; `DSH_TUNNEL_GEODATA_DIR` can point at a local directory for offline use. If the databases are unavailable it falls back to a global proxy and says so clearly in the settings page.
 - **Direct list**: When domestic split routing misses a site, add domains, IPs or CIDR blocks to go direct from the settings page.
+- **Auto-connect (new in 1.1.7)**: The **Auto-connect** switch below **Test exit** (off by default). When on, DSH connects with the selected node every time it starts. The switch is controlled by you alone — connecting or disconnecting manually never changes it.
 - **Agent tool**: Provides `tunnel_connection` to query status, import a subscription, connect, disconnect, switch nodes and test the exit.
 
 ## Usage
 
 1. Open **Settings → Outbound Network** at the bottom of the sidebar.
 2. Paste a subscription URL and click **Save & parse**.
-3. Pick a node and click **Connect**.
+3. Pick a node and click **Connect**. A background exit self-check runs right after connecting; anomalies show up in the same status area.
 4. Click **Test exit** to check the public IP.
 5. Click **Disconnect** when you no longer need the proxy — this restores direct access and removes the proxy environment settings for later subprocesses.
+6. To have DSH connect on every start, tick **Auto-connect** below **Test exit** (off by default; only you change it).
 
 After installing this plugin in a different DSH installation you must re-enter your subscription; the repository contains no personal subscriptions, node credentials or runtime configuration.
 
@@ -141,7 +144,7 @@ When `GEOSITE,cn` coverage is incomplete, add entries under **Settings → Outbo
 | IP address | `192.168.1.5`, `2001:db8::1` | That address goes direct |
 | CIDR block | `10.20.30.0/24` | That block goes direct |
 
-Changes take effect on the next connection.
+Disconnect first before changing this list (while connected the core still runs the old configuration); changes take effect on the next connection.
 
 Deployers can also preset a fixed direct list through plugin configuration; it is merged with the entries from the UI (configured entries come first and are not overridden by the UI):
 
@@ -154,6 +157,25 @@ Deployers can also preset a fixed direct list through plugin configuration; it i
       - example.com
       - 10.20.30.0/24
 ```
+
+### Auto-connect
+
+The **Auto-connect** switch below **Test exit** is **off by default**:
+
+| Switch | Next DSH start |
+|---|---|
+| ticked | connects automatically (same node) |
+| cleared | no auto-connect; DSH starts disconnected |
+
+Deliberate details:
+
+- **You control it, nothing else does**: clicking **Connect** does not tick it and **Disconnect** does not clear it. Otherwise you could not tell who turned the switch on, and there would be no way to say "connect manually this time, but not next time".
+- **A failure does not turn it off**: if the automatic connect fails (no network yet at boot, for example) the error is shown in the settings page but the switch stays on, so the next start tries again.
+- **No usable nodes, no attempt**: with an empty subscription, or when every node is hidden by the security policy, startup skips the attempt instead of surfacing a pointless "add a subscription" error.
+- **Safe upgrade**: a `state.json` from 1.1.6 or earlier has no such field; a missing value counts as **off**, so upgrading never silently routes DSH through a proxy.
+- **It never touches the current session**: the switch only decides whether the *next* start connects.
+
+Auto-connect shares the same serial queue as a manual click, so two cores are never started at once; startup waits about a second before connecting so the host can finish registering its services.
 
 ### Pasting a config directly (no subscription URL needed)
 
@@ -173,7 +195,7 @@ If your current network cannot reach the subscription URL, switch to **Paste YAM
 
 The plugin does not reuse proxy groups or routing rules from the subscription; it creates a fixed `select` proxy group. Domestic-direct split routing is enabled by default: traffic matching `GEOSITE,cn` and `GEOIP,CN` goes direct and only the rest uses the selected node. Local, loopback and RFC1918 private addresses always go direct. When the rule databases are missing it falls back to a global proxy.
 
-Clash `hosts` mappings from the subscription are preserved, for compatibility with subscriptions that use a special domain as a node `server` and map it to a real CDN address via `hosts`. On connect the plugin additionally resolves every proxy server: IPv6-only nodes (IPv6 answer only) get their AAAA address pinned automatically, avoiding connection failures caused by the core's `ipv6: false`; resolution failures degrade silently and never block the connection.
+Clash `hosts` mappings from the subscription are preserved, for compatibility with subscriptions that use a special domain as a node `server` and map it to a real CDN address via `hosts`. On connect the plugin additionally resolves every proxy server: IPv6-only nodes (IPv6 answer only) get their AAAA address pinned automatically so their hostname can be resolved at all; resolution failures degrade silently and never block the connection.
 
 Nodes whose `server` is an IPv6 literal (for example `[2001:db8::1]`) are a separate case: the core refuses to dial them while `ipv6` is off, and `hosts` pinning does not apply to literals. Enable **IPv6** in the settings page for those. It is a global switch — turning it on also enables AAAA resolution for every domain, so only enable it when your network can actually reach IPv6.
 
@@ -183,7 +205,7 @@ Runtime data lives in `~/.dsh/tunnel/` under your user directory (override with 
 
 | Relative path | Purpose |
 |---|---|
-| `~/.dsh/tunnel/state.json` | Subscription URL, parsed nodes, selected node and quota info. |
+| `~/.dsh/tunnel/state.json` | Subscription URL, parsed nodes, selected node, quota info and the auto-connect switch. |
 | `~/.dsh/tunnel/config.yaml` | The mihomo config generated on connect. |
 | `~/.dsh/tunnel/GeoSite.dat` | Domestic domain routing database. Downloaded and SHA256-verified on first connect; read from `DSH_TUNNEL_GEODATA_DIR` when set. |
 | `~/.dsh/tunnel/GeoIP.dat` | IP geolocation database. Same as above. |
@@ -202,7 +224,7 @@ When upgrading from 1.1.4 or earlier, the old `.data/state.json` is copied to th
 - **Verification status is visible**: The settings page distinguishes "verified", "verification failed" and "using a custom core (unverified)" instead of showing the core as ready merely because the file exists.
 - **Subscription URL masking**: State returned to the front end never exposes tokens/passwords from the subscription link (embedded credentials are replaced with `***`).
 - **Certificate-check warnings**: Nodes that declare certificate verification disabled (`skip-cert-verify` / `allowInsecure`) are marked with a `!` badge in the node list, warning of a man-in-the-middle risk.
-- **Insecure nodes hidden by default**: By default `skip-cert-verify` nodes are hidden (certificate verification off means MITM sniffing risk). They stay in the subscription and simply do not participate in connecting. To use them, enable "Allow insecure nodes" in the settings page; the switch is reversible and needs no re-import.
+- **Insecure nodes hidden by default**: By default `skip-cert-verify` nodes are hidden (certificate verification off means MITM sniffing risk). They stay in the subscription and simply do not participate in connecting. To use them, enable "Allow insecure nodes" in the settings page; the switch is reversible and needs no re-import. Disconnect first before changing it.
 
 ## Core and platforms
 

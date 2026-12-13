@@ -25,15 +25,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Syntax check
+        # 逐个列 lib/*.js 的写法漏过新增的 lib/atomic-write.js。改成遍历目录：
+        # 以后加模块不用再想起来补一行，也不会因为漏列而失去语法检查。
         run: |
           node --check index.js
           node --check client.js
-          node --check lib/subscription.js
-          node --check lib/mihomo.js
-          node --check lib/ip.js
-          node --check lib/resolve.js
-          node --check lib/vless.js
-          node --check lib/notices.js
+          for file in lib/*.js; do node --check "$file"; done
 
       - name: Lint
         run: pnpm exec eslint .
