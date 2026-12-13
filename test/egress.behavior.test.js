@@ -438,3 +438,28 @@ test('内核退出清理与新连接接管：旧清理不能把阶段写成 erro
     assert.equal(final.lastError, null);
   } finally { t.kill(); }
 });
+
+
+test('手动测试进行中被断开：成功结论不能写进新状态（Q2）', async () => {
+  // testEgress 的 current 守卫在 ok 分支是单点（failed 分支还有第二次 epoch
+  // 复查）。慢探测期间断开会让 resetEgress() 递增 epoch；若 current 恒真，
+  // 断开后仍会把 exitIp/egress=ok 写回，界面出现「未连接但出口正常」。
+  const t = await boot({ fakeCore: true, egress: 'slow-ok', egressDelayMs: 600 });
+  try {
+    await t.call({ action: 'connect' });
+    await waitForState(t, (x) => x.connected === true && x.egress?.status === 'ok');
+    assert.equal((await t.state()).exitIp, '198.51.100.9');
+
+    const pending = t.call({ action: 'test' });
+    await t.wait(100); // 探测仍在飞
+    const disc = await t.call({ action: 'disconnect' });
+    assert.equal(disc.ok, true);
+    await pending; // 探测返回；此时 current 必须为 false
+    await t.wait(100);
+
+    const after = await t.state();
+    assert.equal(after.connected, false);
+    assert.equal(after.exitIp, null, '断开后不能残留上一轮出口 IP');
+    assert.notEqual(after.egress.status, 'ok', '断开后不能把出口结论写回 ok');
+  } finally { t.kill(); }
+});
