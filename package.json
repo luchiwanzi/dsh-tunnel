@@ -66,5 +66,14 @@
     "@eslint/js": "^9.0.0",
     "eslint": "^9.0.0",
     "globals": "^15.0.0"
+  },
+  "optionalDependencies": {
+    "@pkgship/mihomo-linux-amd64": "1.19.33",
+    "@pkgship/mihomo-linux-arm64": "1.19.33",
+    "@pkgship/mihomo-darwin-amd64": "1.19.33",
+    "@pkgship/mihomo-darwin-arm64": "1.19.33",
+    "@pkgship/mihomo-windows-amd64": "1.19.33",
+    "@pkgship/mihomo-windows-arm64": "1.19.33",
+    "@pkgship/mihomo-android-arm64": "1.19.33"
   }
 }

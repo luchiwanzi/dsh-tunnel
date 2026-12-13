@@ -284,7 +284,7 @@ function call(body) {
         resolve(JSON.parse(text));
       },
     };
-    apiHandler(req, res, workerData.connectionApi === 'dsh3' ? { principal: { kind: 'owner' } } : undefined);  });
+    apiHandler(req, res, workerData.connectionApi === 'dsh3' ? { principal: { kind: workerData.connectionPeerKind || 'owner' } } : undefined);  });
 }
 
 parentPort.on('message', async (msg) => {

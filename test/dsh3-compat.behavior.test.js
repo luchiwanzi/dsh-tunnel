@@ -43,3 +43,13 @@ test('DSH 0.3 没有 Peer 的旧调用形态也必须走 admit 兜底', async ()
     assert.equal(res.state.phase, 'idle');
   } finally { t.kill(); }
 });
+
+
+test('非 owner Peer（LiveShare 读者）必须被拒绝（403）', async () => {
+  const t = await boot({ connectionApi: 'dsh3', connectionPeerKind: 'viewer' });
+  try {
+    const res = await t.call({ action: 'state' });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 403, 'viewer 不能读隧道状态');
+  } finally { t.kill(); }
+});
