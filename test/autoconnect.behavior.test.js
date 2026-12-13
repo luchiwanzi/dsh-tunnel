@@ -2,6 +2,7 @@
 // 通过 HTTP API 驱动，断言可观察的状态与磁盘内容。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { boot, demoNode } from './helpers/tunnel-harness.js';
 
@@ -656,7 +657,6 @@ test('已连接时不允许改「允许不安全节点」/直连名单（A1）',
   } finally { t.kill(); }
 });
 
-
 test('state.json 读不出来时，setIpv6/setDirectHosts 必须拒绝写盘，磁盘逐字节不变（P1-1）', async () => {
   // saveState() 里的 stateLoaded 守卫是「读盘失败 → 用空状态覆盖磁盘」的最后
   // 一道防线；此前只有 setAutoConnect 自己那份同名守卫有用例，走 saveState()
@@ -685,6 +685,48 @@ test('state.json 读不出来时，setIpv6/setDirectHosts 必须拒绝写盘，�
   } finally { t.kill(); }
 });
 
+test('热重载会终止旧内核，而不是留下孤儿进程（B2）', async () => {
+  const t = await boot({ fakeCore: true, egress: 'ok' });
+  try {
+    await t.call({ action: 'connect' });
+    await t.wait(800);
+    const before = await t.coreStats();
+    assert.equal(before.spawns, 1, '前提：只有一个内核');
+    assert.equal(before.terminations, 0);
+    assert.equal(existsSync(`${t.dir}/config.yaml`), true, '前提：连接后存在 config.yaml');
+
+    await t.reapply();
+    await t.wait(500);
+    const after = await t.coreStats();
+    assert.ok(after.terminations >= 1, '重载必须终止旧内核，不能留下孤儿进程');
+
+    assert.equal(existsSync(`${t.dir}/config.yaml`), false, '重载后含凭据的 config.yaml 必须清掉（A5）');
+
+    const state = await t.state();
+    assert.equal(state.connected, false);
+    assert.equal(state.phase, 'idle');
+  } finally { t.kill(); }
+});
+
+test('重载落在连接中：旧流程不能把新实例标成 connected（B3）', async () => {
+  const t = await boot({ fakeCore: true, slowCheckMs: 900 });
+  try {
+    const pending = t.call({ action: 'connect' });
+    await t.wait(150);
+    await t.reapply();
+
+    const result = await pending;
+    assert.equal(result.ok, false, '旧实例的连接必须被作废');
+    assert.match(result.error?.message ?? '', /重新加载|作废/);
+
+    const state = await t.state();
+    assert.equal(state.connected, false, '不能出现 connected=true 但端口全 null 的僵尸状态');
+    assert.equal(state.port, null);
+    assert.notEqual(state.phase, 'connected');
+    const stats = await t.coreStats();
+    assert.equal(stats.spawns, 0, '旧流程应在拉起内核前就被截断');
+  } finally { t.kill(); }
+});
 
 test('replace 写盘期间重载：旧写盘不能把新实例的 stateLoaded 翻真（P2）', async () => {
   // stateWriteDelayMs 把 state.json 临时文件的写拉开 800ms：import 的 replace
@@ -722,7 +764,29 @@ test('replace 写盘期间重载：旧写盘不能把新实例的 stateLoaded �
     assert.equal(toggle.ok, false, 'stateLoaded 不能被陈旧 replace 写盘翻真');
     assert.match(toggle.error?.message ?? '', /本地状态读取失败/);
 
+    const diskRaw = await readFile(t.stateFile, 'utf8');
+    assert.equal(diskRaw, BROKEN_STATE, '旧写盘在 rename 前被拦下，磁盘必须保持原样');
+  } finally { t.kill(); }
+});
+
+
+test('写盘期间重载：旧实例不能在 rename 前落盘（Q3）', async () => {
+  // 初始 autoConnect=false，慢写 1500ms 时点「开启」并在 200ms 时 reapply。
+  // 旧实例的写盘即使已经写到临时文件，也必须在 rename 前发现 epoch 变化并放弃，
+  // 磁盘保持 false；否则调用方报「已作废」、重启却自动连接。
+  const t = await boot({ autoConnect: false, stateWriteDelayMs: 1500 });
+  try {
+    const pending = t.call({ action: 'setAutoConnect', autoConnect: true });
+    await t.wait(200);
+    await t.reapply();
+    const res = await pending;
+    assert.equal(res.ok, false, '旧实例的写入必须报作废');
+    assert.match(res.error?.message ?? '', /重新加载|作废/);
+    await t.wait(1600);
+
     const disk = JSON.parse(await readFile(t.stateFile, 'utf8'));
-    assert.deepEqual(disk.nodes.map((node) => node.name), ['imported'], '磁盘不能被空状态覆盖');
+    assert.equal(disk.autoConnect, false, '旧实例不能在重载后把 autoConnect=true 落盘');
+    const memory = await t.state();
+    assert.equal(memory.subscription.autoConnect, false);
   } finally { t.kill(); }
 });

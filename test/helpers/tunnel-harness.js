@@ -53,7 +53,6 @@ export async function boot({
   stateWriteDelayMs = 0,
   // 宿主 Connection API：legacy（requestRejection）或 dsh3（admit + Peer）。
   connectionApi = 'legacy',
-  // WebServer 传入的 Peer 身份：owner 或 viewer（LiveShare 读者）。
   connectionPeerKind = 'owner',
 } = {}) {
   seq += 1;

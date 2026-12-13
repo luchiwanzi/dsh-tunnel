@@ -4,7 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+  # 所有 PR 都跑：stacked PR 的 base 是 feat/*，原先只匹配 main 会漏掉 #15/#16/#17。
+  # 仍保留手动入口，便于对任意分支补跑。
+  workflow_dispatch:
 
 jobs:
   test:
