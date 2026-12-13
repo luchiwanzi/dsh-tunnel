@@ -42,6 +42,12 @@ Works for both desktop and cloud-server deployments. The typical flow is **impor
 
 ## Installation
 
+> **Upgrading to DSH 0.3? Read this first**
+>
+> Re-enter your subscription once before connecting: open **Settings → Outbound Network**, paste a **Clash / mihomo subscription URL** or a **Base64 node list** into “Subscription”, or use **Paste YAML** for a full config, then click **Save & parse** and **Connect** after the nodes appear.
+>
+> DSH 0.3 changed the plugin host; a subscription or node list saved by the old settings page may not be picked up by the new host. Re-entering it avoids “no subscription configured” or an empty node list. See “Upgrading from DSH 0.2 to DSH 0.3” below for the exact steps.
+
 ### Option 1: Official plugin marketplace (easiest)
 
 In the target DSH app, open **Settings → Plugin Marketplace** (or **Plugin Management → Add Plugin**) and search for:
@@ -87,6 +93,17 @@ dsh plugin --profile <profile> remove dsh-tunnel
 ```
 
 Disconnect first. If you want to keep your subscription configuration, back up the runtime data beforehand.
+
+### Upgrading from DSH 0.2 to DSH 0.3
+
+DSH 0.3 changed the plugin host and how the settings page is loaded. After upgrading, **re-enter your subscription once before connecting**, even if the old version had saved it:
+
+1. Open **Settings → Outbound Network**.
+2. Paste a **Clash / mihomo subscription URL** or a **Base64 node list** into “Subscription”; you can also use **Paste YAML** for a full config.
+3. Click **Save & parse** and confirm the node list appears.
+4. Select a node and click **Connect**.
+
+This ensures the current DSH 0.3 profile sees the same subscription, nodes, and core config. If the settings page already shows nodes and connects normally, no extra action is needed. This release is verified on **DSH 0.3.0-rc.1**.
 
 ## Features
 
