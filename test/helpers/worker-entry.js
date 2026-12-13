@@ -242,7 +242,9 @@ const ctx = {
   effect(fn) { const d = fn(); return () => { if (typeof d === 'function') d(); }; },
   webServer: { register({ handler }) { apiHandler = handler; return () => {}; } },
   tools: { register(tool) { toolDefinition = tool; return () => {}; } },
-  connection: { requestRejection: () => undefined },
+  connection: String(workerData.connectionApi).startsWith('dsh3')
+    ? { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+    : { requestRejection: () => undefined },
   subprocess: {
     spawn(options = {}) {
       if (!fakeCore) throw new Error('测试桩不应启动内核');
@@ -275,10 +277,14 @@ function call(body) {
     req.headers = { 'content-type': 'application/json', 'content-length': String(payload.length) };
     const res = {
       statusCode: 200, headersSent: false, setHeader() {},
-      end(text) { this.headersSent = true; resolve(JSON.parse(text)); },
+      end(text) {
+        this.headersSent = true;
+        // 403/405 等拒绝是空 body：resolve 一个可断言的结果，不能让调用悬挂。
+        if (text === undefined || text === '') { resolve({ ok: false, status: this.statusCode }); return; }
+        resolve(JSON.parse(text));
+      },
     };
-    apiHandler(req, res);
-  });
+    apiHandler(req, res, workerData.connectionApi === 'dsh3' ? { principal: { kind: 'owner' } } : undefined);  });
 }
 
 parentPort.on('message', async (msg) => {

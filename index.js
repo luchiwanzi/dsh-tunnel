@@ -314,7 +314,13 @@ export function apply(ctx, config = {}) {
     });
 
   ctx.effect(
-    () => ctx.webServer.register({ kind: 'exact', path: API_PATH, handler: (req, res) => handleApi(ctx, req, res) }),
+    () => ctx.webServer.register({
+      kind: 'exact',
+      path: API_PATH,
+      // DSH 0.3 的 WebServer 已经完成来源与凭据准入，并把 Peer 作为第三个参数
+      // 传进来；旧版本没有 Peer，走 handleApi 里的 requestRejection 兼容分支。
+      handler: (req, res, peer) => handleApi(ctx, req, res, peer),
+    }),
     'tunnel: management API',
   );
 
@@ -785,16 +791,41 @@ function statusMessage() {
       : '未连接；尚未配置订阅';
 }
 
-async function handleApi(ctx, req, res) {
+/** 连接层准入：DSH 0.3 用 connection.admit；旧版本用 requestRejection。 */
+function connectionRejection(ctx, req) {
+  const connection = ctx.connection;
   try {
-    let rejection;
-    try {
-      rejection = ctx.connection.requestRejection(req);
-    } catch {
-      rejection = 403;
+    if (connection && typeof connection.admit === 'function') {
+      const admission = connection.admit(req);
+      if (admission === null || typeof admission !== 'object') return 403;
+      if ('rejection' in admission) return admission.rejection;
+      // 认证通过但只允许 owner 控制隧道（LiveShare 读者不能改连接设置）。
+      if (admission.peer?.principal?.kind !== 'owner') return 403;
+      return undefined;
     }
-    if (rejection !== undefined) {
-      res.statusCode = rejection;
+    if (connection && typeof connection.requestRejection === 'function') {
+      return connection.requestRejection(req);
+    }
+    return 401;
+  } catch {
+    return 403;
+  }
+}
+
+async function handleApi(ctx, req, res, peer) {
+  try {
+    // 新版本 WebServer 已把准入后的 Peer 传进来；旧版本没有 Peer，才在这里补做
+    // 准入。旧代码无条件调用 requestRejection，在 DSH 0.3 上会抛 TypeError，
+    // 被下面的 catch 固定成 403 —— 设置页所有请求都显示 HTTP 403。
+    if (peer === undefined) {
+      const rejection = connectionRejection(ctx, req);
+      if (rejection !== undefined) {
+        res.statusCode = rejection;
+        res.end();
+        return;
+      }
+    } else if (peer.principal?.kind !== 'owner') {
+      res.statusCode = 403;
       res.end();
       return;
     }
@@ -1268,9 +1299,14 @@ async function rememberAutoConnect(next) {
  * 失败不重试、也不改 autoConnect：网络可能只是还没就绪，用户下次打开
  * DSH 时应该再试一次，而不是被这次失败永久关掉。
  */
+/** 自动连接的「用户意图」：链上还有待提交值时以它为准，否则读内存。 */
+function autoConnectIntent() {
+  return pendingAutoConnect !== null ? pendingAutoConnect.value : state.autoConnect === true;
+}
+
 function scheduleAutoConnect() {
   if (runtime.disposed) return;
-  if (state.autoConnect !== true) return;
+  if (autoConnectIntent() !== true) return;
   if (runtime.connected) return;
   // 没有可连接的节点就别开——启动时弹一条"请先填写订阅"毫无意义。
   if (activeNodes().length === 0) return;
@@ -1288,7 +1324,7 @@ function scheduleAutoConnect() {
   // 拉内核容易撞上宿主还在初始化的窗口。unref 保证它不会拖住宿主退出。
   autoConnectTimer = setTimeout(() => {
     autoConnectTimer = null;
-    if (runtime.disposed || runtime.connected || state.autoConnect !== true) return;
+    if (runtime.disposed || runtime.connected || autoConnectIntent() !== true) return;
     // 这个定时器属于上一个实例：已经重载过了，别再发起连接。
     if (instanceEpoch !== stateEpoch) return;
     // 这 1.2 秒里用户点过断开，就别再连了。
