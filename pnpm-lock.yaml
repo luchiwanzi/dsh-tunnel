@@ -24,6 +24,28 @@ importers:
       globals:
         specifier: ^15.0.0
         version: 15.15.0
+    optionalDependencies:
+      '@pkgship/mihomo-android-arm64':
+        specifier: 1.19.33
+        version: 1.19.33
+      '@pkgship/mihomo-darwin-amd64':
+        specifier: 1.19.33
+        version: 1.19.33
+      '@pkgship/mihomo-darwin-arm64':
+        specifier: 1.19.33
+        version: 1.19.33
+      '@pkgship/mihomo-linux-amd64':
+        specifier: 1.19.33
+        version: 1.19.33
+      '@pkgship/mihomo-linux-arm64':
+        specifier: 1.19.33
+        version: 1.19.33
+      '@pkgship/mihomo-windows-amd64':
+        specifier: 1.19.33
+        version: 1.19.33
+      '@pkgship/mihomo-windows-arm64':
+        specifier: 1.19.33
+        version: 1.19.33
 
 packages:
 
