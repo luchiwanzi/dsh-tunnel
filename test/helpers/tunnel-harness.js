@@ -39,6 +39,8 @@ export async function boot({
   egress = 'ok',
   // 假内核的节点延迟测试是否通过：false 模拟「节点本身不可达」。
   nodeDelay = true,
+  // 假内核 /version 的响应延迟：把连接停在 spawn 之后、waitForCore 期间（B3b）。
+  coreApiDelayMs = 0,
   egressDelayMs = 0,
   // 配置自检（假的 mihomo -t）延迟多久：用来可控地占住 taskQueue，
   // 不再把行为测试押在真实网络对 8.8.8.8:9 的反应上。
@@ -51,6 +53,12 @@ export async function boot({
   removeConfigDelayMs = 0,
   // 延迟 state.json 临时文件的写入，用于复现 replace 写盘 × 热重载窗口（P2）。
   stateWriteDelayMs = 0,
+  // 逐次延迟 state.json 的临时文件写入（第 1 次、第 2 次…）：让旧写盘慢、新写盘快（Q4）。
+  stateWriteDelays = null,
+  // 延迟 state.json 的 rename（Q3 检查已通过之后），用于命中写盘后复查（A7）。
+  stateRenameDelayMs = 0,
+  // 入口预置一个可控延迟的遗留 proxyDispose，用于覆盖 teardown 后复查（C7）。
+  leftoverProxyDisposeDelayMs = 0,
   // 宿主 Connection API：legacy（requestRejection）或 dsh3（admit + Peer）。
   connectionApi = 'legacy',
   connectionPeerKind = 'owner',
@@ -76,11 +84,15 @@ export async function boot({
       fakeCore,
       egress,
       nodeDelay,
+      coreApiDelayMs,
       egressDelayMs,
       slowCheckMs,
       proxyDisposeDelayMs,
       removeConfigDelayMs,
       stateWriteDelayMs,
+      stateWriteDelays,
+      stateRenameDelayMs,
+      leftoverProxyDisposeDelayMs,
       connectionApi,
       connectionPeerKind,
     },

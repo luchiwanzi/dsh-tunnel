@@ -31,13 +31,33 @@ if (Number(workerData.removeConfigDelayMs) > 0) {
 }
 // 测试注入点：拉长 state.json 临时文件的 writeFile，用于复现「replace 写盘
 // 期间热重载 → 旧实例把新实例 stateLoaded 翻真」的窗口（P2）。
-if (Number(workerData.stateWriteDelayMs) > 0) {
+// stateWriteDelays 是逐次延迟列表（第 1 次、第 2 次…），用于让旧写盘慢、新写盘快（Q4）。
+const stateWriteDelays = Array.isArray(workerData.stateWriteDelays)
+  ? workerData.stateWriteDelays.map((ms) => Number(ms) || 0)
+  : null;
+if (Number(workerData.stateWriteDelayMs) > 0 || stateWriteDelays !== null) {
   const realWriteFile = fsPromises.writeFile.bind(fsPromises);
+  let tempWriteCount = 0;
   fsPromises.writeFile = async (target, data, options) => {
     if (String(target).endsWith('.tmp')) {
-      await new Promise((resolve) => setTimeout(resolve, Number(workerData.stateWriteDelayMs)));
+      const delay = stateWriteDelays !== null
+        ? (stateWriteDelays[tempWriteCount] ?? 0)
+        : Number(workerData.stateWriteDelayMs);
+      tempWriteCount += 1;
+      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     }
     return realWriteFile(target, data, options);
+  };
+}
+// 测试注入点：在 rename 真正执行前延迟 state.json 的改名。Q3 检查发生在这之前，
+// 所以重载落在延迟里时写盘会越过 Q3，必须由写盘返回后的 A7 复查拦住。
+if (Number(workerData.stateRenameDelayMs) > 0) {
+  const realRename = fsPromises.rename.bind(fsPromises);
+  fsPromises.rename = async (from, to) => {
+    if (String(to).endsWith('state.json')) {
+      await new Promise((resolve) => setTimeout(resolve, Number(workerData.stateRenameDelayMs)));
+    }
+    return realRename(from, to);
   };
 }
 
@@ -169,7 +189,10 @@ function startFakeCoreApi(configPath) {
       return;
     }
     if (url.pathname === '/version') {
-      send(200, { version: workerData.coreVersion || 'v1.19.33-fake', meta: true });
+      const payload = { version: workerData.coreVersion || 'v1.19.33-fake', meta: true };
+      const delay = Number(workerData.coreApiDelayMs) || 0;
+      if (delay > 0) setTimeout(() => send(200, payload), delay);
+      else send(200, payload);
       return;
     }
     send(200, {});
@@ -197,7 +220,7 @@ function fakeCheckHandle() {
 }
 
 // 假内核的统计与崩溃入口：内核退出路径（failFromCoreExit）必须能被测试触发。
-const coreStats = { spawns: 0, terminations: 0 };
+const coreStats = { spawns: 0, terminations: 0, waits: 0 };
 let activeFakeCore = null;
 
 /** 真正的内核进程替身：起 API server；done 默认永不落定，崩溃时可显式结束。 */
@@ -232,7 +255,7 @@ function fakeCoreHandle() {
         // 已关闭。
       }
     },
-    waitForExit() { return Promise.resolve(); },
+    waitForExit() { coreStats.waits += 1; return Promise.resolve(); },
   };
   return handle;
 }
@@ -268,6 +291,14 @@ function activate() {
   mod.apply(ctx, { corePath: 'C:/nonexistent/mihomo.exe' });
 }
 activate();
+if (Number(workerData.leftoverProxyDisposeDelayMs) > 0) {
+  if (mod.__testRuntime === null || typeof mod.__testRuntime !== 'object') {
+    throw new Error('当前入口没有提供 __testRuntime，无法构造 C7 遗留资源');
+  }
+  mod.__testRuntime.proxyDispose = async () => {
+    await new Promise((resolve) => setTimeout(resolve, Number(workerData.leftoverProxyDisposeDelayMs)));
+  };
+}
 
 function call(body) {
   return new Promise((resolve) => {

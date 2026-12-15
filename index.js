@@ -163,6 +163,12 @@ const runtime = {
   stopping: false,
 };
 
+/**
+ * 仅供测试构造「入口时已有遗留资源」的异常状态（C7）：worker-entry 在调用
+ * connect 前通过它设置一个可控延迟的 proxyDispose。生产代码不读取这个导出。
+ */
+export const __testRuntime = runtime;
+
 let ready = Promise.resolve();
 let taskQueue = Promise.resolve();
 /**
@@ -925,9 +931,11 @@ async function dispatch(action, message) {
     return { state: publicState() };
   }
   if (action === 'connect') {
-    // 把入队这一刻的取消代号带上：排队期间用户点了断开，这条任务就该作废。
+    // 把入队这一刻的取消代号与实例代号一起带上：排队期间用户点了断开，或插件
+    // 发生了热重载，这条任务就该作废（重载后 stateEpoch 已经递增）。
     const epoch = runtime.userDisconnectEpoch;
-    await enqueue(() => connectInternal(epoch));
+    const instanceEpoch = stateEpoch;
+    await enqueue(() => connectInternal(epoch, instanceEpoch));
     return { state: publicState() };
   }
   if (action === 'disconnect') {
@@ -1032,7 +1040,7 @@ function throwIfCancelled(instanceEpoch) {
   if (runtime.disposed) throw new Error('插件已卸载');
   // 热重载后旧实例的连接必须作废：新实例已经重置了 runtime/state，旧流程再
   // 继续跑会往新实例上写（重载落在连接收尾几毫秒就会造出 connected=true 但
-  // 端口全 null）。instanceEpoch 由 connectInternal 在入队后捕获。
+  // 端口全 null）。instanceEpoch 由调用方在入队时快照并传入。
   if (typeof instanceEpoch === 'number' && instanceEpoch !== stateEpoch) {
     throw new Error('插件已重新加载，本次连接已作废');
   }
@@ -1372,8 +1380,9 @@ function scheduleAutoConnect(instanceEpoch) {
     // 这 1.2 秒里用户点过断开，就别再连了。
     if (epoch !== runtime.userDisconnectEpoch) return;
     // 走 enqueue：自动连接与用户点击共用同一条串行队列，不会两个内核
-    // 同时被拉起来。
-    enqueue(() => connectInternal(epoch)).catch((error) => {
+    // 同时被拉起来。定时器里也把 apply() 传入的 instanceEpoch 带上：检查
+    // 通过到任务真正开跑之间还隔着队列，期间重载同样必须作废。
+    enqueue(() => connectInternal(epoch, instanceEpoch)).catch((error) => {
       // 启动期没有界面可弹窗，只落日志；状态页仍会显示 lastError。
       const logger = hostContext?.logger;
       const message = errorMessage(error);
@@ -1388,17 +1397,22 @@ function scheduleAutoConnect(instanceEpoch) {
  *   就说明这条连接已经被用户取消，必须直接放弃，否则用户点了断开、界面也
  *   回到了 idle，队列一空它又会把内核拉起来。
  */
-async function connectInternal(epoch) {
+async function connectInternal(epoch, instanceEpoch) {
   if (runtime.disposed) throw new Error('插件已卸载');
+  // 入队时快照的实例代号：若任务排队期间发生了热重载（apply 重入），这里
+  // 必须立刻放弃，不能等到函数体内再读 stateEpoch 而把旧任务认成新实例（P2）。
+  if (typeof instanceEpoch === 'number' && instanceEpoch !== stateEpoch) {
+    throw new Error('插件已重新加载，本次连接已作废');
+  }
   if (typeof epoch === 'number' && epoch !== runtime.userDisconnectEpoch) throw cancelledError();
   if (runtime.connected) return publicState();
   if (runtime.proxyDispose !== null || runtime.coreHandle !== null) await teardownRuntime();
   // teardown 期间用户可能点了断开：入队时的代号已经过期，不能继续连（C7）。
   if (typeof epoch === 'number' && epoch !== runtime.userDisconnectEpoch) throw cancelledError();
 
-  // 本流程属于哪个插件实例。热重载（apply 重入）后 stateEpoch 变化：旧实例的
-  // 连接不能继续往新实例的 runtime/state 上写。所有 await 之后都要复查一次。
-  const instanceEpoch = stateEpoch;
+  // 本流程属于哪个插件实例由调用方在入队时快照（上面的入口检查已挡住排队期间
+  // 的重载）。热重载（apply 重入）后 stateEpoch 变化：旧实例的连接不能继续往
+  // 新实例的 runtime/state 上写，所有 await 之后都要复查一次。
   // 自己拉起的资源先记在局部：stale 收尾时只能清自己，不能碰新实例。
   let localHandle = null;
   let localAbort = null;
