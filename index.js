@@ -408,6 +408,9 @@ export function apply(ctx, config = {}) {
   stateLoaded = false;
   shutdownPromise = undefined;
   taskQueue = Promise.resolve();
+  // saveChain 与 taskQueue 对称重置：旧链任务已因 epoch 作废，新实例的第一次
+  // 写盘不能排在旧链尾后等它（Q4）；旧任务若已走到 rename 前，由 writeStateFile
+  // 的 epoch 复核阻止落盘（Q3）。
   saveChain = Promise.resolve();
   httpProxyPromise = undefined;
 
