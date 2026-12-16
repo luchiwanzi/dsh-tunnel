@@ -563,6 +563,67 @@ test('读盘失败时 setAutoConnect(false) 也必须报错，不能回 ok:true�
   } finally { t.kill(); }
 });
 
+const BROKEN_STATE_N3 = '{ this is not json';
+
+test('读盘失败态下 import 写盘失败：lastError 保留且内存回滚（N3）', async () => {
+  const t = await boot({ autoConnect: false, nodes: [demoNode] });
+  try {
+    await writeFile(t.stateFile, BROKEN_STATE_N3);
+    await t.reapply();
+    const failedLoad = await waitUntil(t, async () => (await t.state()).phase === 'error');
+    assert.equal(failedLoad, true);
+    const before = await t.state();
+    assert.match(before.lastError ?? '', /读取本地状态失败/);
+    assert.equal(before.nodes.length, 0);
+
+    await rm(t.stateFile, { force: true });
+    await mkdir(t.stateFile);
+    const failed = await t.call({ action: 'import', content: 'proxies:\n  - name: imported\n    type: ss\n    server: 1.2.3.4\n    port: 8388\n    cipher: aes-128-gcm\n    password: x\n' });
+    assert.equal(failed.ok, false, '写盘失败必须报错');
+    const after = await t.state();
+    assert.equal(after.phase, 'error');
+    assert.match(after.lastError ?? '', /读取本地状态失败/, '失败时不能丢掉读盘失败的真实原因');
+    assert.equal(after.nodes.length, 0, '失败的导入不能把新节点写进内存');
+
+    await rm(t.stateFile, { recursive: true, force: true });
+    const rescued = await t.call({ action: 'import', content: 'proxies:\n  - name: imported\n    type: ss\n    server: 1.2.3.4\n    port: 8388\n    cipher: aes-128-gcm\n    password: x\n' });
+    assert.equal(rescued.ok, true, JSON.stringify(rescued));
+    const saved = await t.state();
+    assert.equal(saved.phase, 'idle');
+    assert.equal(saved.lastError, null);
+    assert.equal(saved.nodes[0]?.name, 'imported');
+  } finally { t.kill(); }
+});
+
+test('读盘失败态下 clear 写盘失败：lastError 保留且内存回滚（N3）', async () => {
+  const t = await boot({ autoConnect: false, nodes: [] });
+  try {
+    await writeFile(t.stateFile, BROKEN_STATE_N3);
+    await t.reapply();
+    const failedLoad = await waitUntil(t, async () => (await t.state()).phase === 'error');
+    assert.equal(failedLoad, true);
+    const before = await t.state();
+    assert.match(before.lastError ?? '', /读取本地状态失败/);
+    assert.equal(before.nodes.length, 0, '读盘失败后初始 state 为空');
+
+    await rm(t.stateFile, { force: true });
+    await mkdir(t.stateFile);
+    const failed = await t.call({ action: 'clear' });
+    assert.equal(failed.ok, false, '写盘失败必须报错');
+    const after = await t.state();
+    assert.equal(after.phase, 'error');
+    assert.match(after.lastError ?? '', /读取本地状态失败/, 'clear 写盘失败不能丢掉 lastError');
+
+    await rm(t.stateFile, { recursive: true, force: true });
+    const rescued = await t.call({ action: 'clear' });
+    assert.equal(rescued.ok, true, JSON.stringify(rescued));
+    const saved = await t.state();
+    assert.equal(saved.phase, 'idle');
+    assert.equal(saved.lastError, null);
+    assert.equal(saved.nodes.length, 0);
+  } finally { t.kill(); }
+});
+
 test('带 UTF-8 BOM 的 state.json 必须正常读取，不能按损坏处理（D4）', async () => {
   // Windows 编辑器很容易写出带 BOM 的 UTF-8；JSON.parse 不认 BOM，以前会走
   // 「读失败 → 用空状态覆盖磁盘」的自救路径，把 ipv6 / directHosts 等设置清空。
@@ -1208,5 +1269,50 @@ test('旧内核在重载后退出：不能误伤新实例的连接（M09 generat
     assert.equal(state.phase, 'connected');
     assert.equal(state.lastError, null);
     assert.equal(existsSync(`${t.dir}/config.yaml`), true, '旧内核退出清理不能删掉新实例的 config');
+  } finally { t.kill(); }
+});
+
+test('连接中内核退出：必须报错、保持未连接且不残留代理/配置（N1）', async () => {
+  const t = await boot({ autoConnect: false, fakeCore: true, proxyInstallDelayMs: 1200, egress: 'ok' });
+  try {
+    const pending = t.call({ action: 'connect' });
+    const started = await waitUntil(t, async () => (await t.runtimeProbe()).proxyInstalls >= 1);
+    assert.equal(started, true, '前提：连接已进入 installProxy 的 await');
+    const crashed = await t.crashCore(0);
+    assert.equal(crashed.ok, true, '前提：内核已退出');
+    const res = await pending;
+    assert.equal(res.ok, false, '连接中内核退出必须让本次连接失败');
+    assert.match(res.error?.message ?? '', /mihomo 已退出/, '错误必须说明内核已退出');
+    await t.wait(150);
+    const state = await t.state();
+    assert.equal(state.connected, false, '内核已退出不能留下 connected=true 的假在线状态');
+    assert.equal(state.phase, 'error', '必须进入 error 态而不是 connected');
+    assert.equal(state.port, null);
+    assert.match(state.lastError ?? '', /mihomo 已退出/, 'lastError 必须保留内核退出原因');
+    const probe = await t.runtimeProbe();
+    assert.equal(probe.hasCoreHandle, false);
+    assert.equal(probe.hasProxyDispose, false, '旧连接不能把已作废的代理句柄写回新 runtime');
+    assert.equal(probe.proxyDisposes, 1, '旧连接必须在 stale 清理中 dispose 自己安装的代理');
+    assert.equal(existsSync(`${t.dir}/config.yaml`), false, '内核退出后含凭据的 config 必须清理');
+  } finally { t.kill(); }
+});
+
+test('连接中内核退出后再次 connect 必须能恢复（N1 重试）', async () => {
+  const t = await boot({ autoConnect: false, fakeCore: true, proxyInstallDelayMs: 1200, egress: 'ok' });
+  try {
+    const pending = t.call({ action: 'connect' });
+    const started = await waitUntil(t, async () => (await t.runtimeProbe()).proxyInstalls >= 1);
+    assert.equal(started, true);
+    await t.crashCore(0);
+    const failed = await pending;
+    assert.equal(failed.ok, false);
+
+    const retry = await t.call({ action: 'connect' });
+    assert.equal(retry.ok, true, '内核退出后重试必须重新启动内核：' + (retry.error?.message ?? ''));
+    const state = await t.state();
+    assert.equal(state.connected, true);
+    assert.equal(state.phase, 'connected');
+    assert.notEqual(state.port, null, '重试成功后端口不能为 null');
+    assert.equal((await t.coreStats()).spawns, 2, '重试必须拉起新内核而不是被假在线短路');
   } finally { t.kill(); }
 });

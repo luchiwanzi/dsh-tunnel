@@ -1349,6 +1349,22 @@ function throwIfCancelled(instanceEpoch, connectGeneration = undefined) {
 }
 
 /**
+ * 连接已拉起内核后的收尾校验：除了用户取消/重载/新尝试接管，还必须确认
+ * 本次内核尝试没有被 failFromCoreExit 判死（它会递增 runtime.generation）。
+ * 否则内核在 waitForGroup/selectOnCore/installProxy 的 await 期间退出后，
+ * 旧连接会继续写回 connected=true，留下 port=null 的假在线状态（N1）。
+ */
+function throwIfConnectionLost(instanceEpoch, connectGeneration, generation, exitState) {
+  throwIfCancelled(instanceEpoch, connectGeneration);
+  if (runtime.generation !== generation || runtime.stopping) {
+    const detail = typeof exitState?.detail === 'string' && exitState.detail !== ''
+      ? exitState.detail
+      : '内核进程已退出';
+    throw new Error(`mihomo 已退出：${detail}`);
+  }
+}
+
+/**
  * 手动处理重定向并逐跳校验，禁止跟随重定向进入内网地址。
  *
  * 每一跳都用 `pinnedFetchAny` 连到**刚校验过的那些地址**：普通 `fetch` 会自己
@@ -1516,6 +1532,9 @@ async function importSubscription(rawContent, instanceEpoch = stateEpoch) {
 
 async function applySubscription(result, options, instanceEpoch = stateEpoch) {
   assertInstanceCurrent(instanceEpoch);
+  // 写盘失败时内存必须回到旧订阅，且不能清掉原 lastError（N3 / ISSUE-07）。
+  // 浅拷贝足够：下面赋值的数组字段都是整体替换，不会改到旧引用。
+  const previous = { ...state };
   state.subscriptionUrl = options.url;
   state.nodes = result.nodes;
   state.hosts = result.hosts ?? {};
@@ -1527,11 +1546,18 @@ async function applySubscription(result, options, instanceEpoch = stateEpoch) {
   // 这样「允许不安全节点」这个开关才是可逆的 —— 关掉再打开，节点还在。
   const visible = activeNodes();
   if (!visible.some((node) => node.name === state.selected)) state.selected = visible[0]?.name ?? '';
-  runtime.lastError = null;
   // 完整的新订阅数据：写的就是刚刚解析出来的全部内容，不依赖读没读出来磁盘。
   // 这也是「state.json 损坏」之后用户能自救的路径之一，必须放行。
-  await saveState({ replace: true, epoch: instanceEpoch });
+  try {
+    await saveState({ replace: true, epoch: instanceEpoch });
+  } catch (error) {
+    // 写盘期间可能重载：旧实例的回滚不能把旧快照覆盖到新实例的 state 上。
+    if (instanceEpoch === stateEpoch) state = previous;
+    throw error;
+  }
   assertInstanceCurrent(instanceEpoch);
+  // 写盘成功后才清旧错误（N3 / ISSUE-07）：失败时 lastError 必须保持原样。
+  runtime.lastError = null;
   // 自救之后别再停在「读取失败」上：数据已经是可用的了。
   if (runtime.phase === 'error') setPhase('idle');
   return publicState();
@@ -1540,6 +1566,7 @@ async function applySubscription(result, options, instanceEpoch = stateEpoch) {
 async function clearSubscription(instanceEpoch = stateEpoch) {
   assertInstanceCurrent(instanceEpoch);
   if (runtime.connected) throw new Error('请先断开连接，再删除订阅');
+  const previous = state;
   state = {
     subscriptionUrl: '',
     nodes: [],
@@ -1559,14 +1586,21 @@ async function clearSubscription(instanceEpoch = stateEpoch) {
     // 自动连接也是用户自己的设置：删订阅不等于关掉它。
     autoConnect: state.autoConnect === true,
   };
-  runtime.lastError = null;
   // 删除本实例拥有的 config，或清理无主遗留文件；不能干掉别的实例刚写入的。
   await removeConfigForCleanup(instanceEpoch);
   assertInstanceCurrent(instanceEpoch);
   // 用户明确要「清空」，落盘的就是清空后的完整状态：放行。
   // 读不出来磁盘时它同样可用 —— 否则用户被损坏的 state.json 锁死，连删订阅都做不到。
-  await saveState({ replace: true, epoch: instanceEpoch });
+  try {
+    await saveState({ replace: true, epoch: instanceEpoch });
+  } catch (error) {
+    // 写盘失败就恢复旧状态：不能报失败却已经把订阅从内存里删掉。
+    if (instanceEpoch === stateEpoch) state = previous;
+    throw error;
+  }
   assertInstanceCurrent(instanceEpoch);
+  // 写盘成功后才清旧错误（N3 / ISSUE-07）；失败时 lastError 必须保留。
+  runtime.lastError = null;
   // 清空也是一次自救：磁盘已经能写、状态已经可用，不该继续显示「读取失败」。
   if (runtime.phase === 'error') setPhase('idle');
   return publicState();
@@ -1744,6 +1778,7 @@ async function connectInternal(epoch, instanceEpoch) {
   let localHandle = null;
   let localAbort = null;
   let localProxyDispose = null;
+  let coreGeneration = null;
 
   runtime.lastError = null;
   const connectAbort = new AbortController();
@@ -1888,6 +1923,7 @@ async function connectInternal(epoch, instanceEpoch) {
     const abort = new AbortController();
     const exitState = { exited: false, detail: '' };
     const generation = ++runtime.generation;
+    coreGeneration = generation;
     runtime.stopping = false;
     setPhase('starting');
 
@@ -1931,10 +1967,10 @@ async function connectInternal(epoch, instanceEpoch) {
       });
 
     const version = await waitForCore(apiPort, secret, exitState);
-    throwIfCancelled(instanceEpoch, connectGeneration);
+    throwIfConnectionLost(instanceEpoch, connectGeneration, generation, exitState);
     runtime.coreVersion = typeof version.version === 'string' ? version.version : CORE_VERSION;
     const groupInfo = await waitForGroup(apiPort, secret, group, exitState);
-    throwIfCancelled(instanceEpoch, connectGeneration);
+    throwIfConnectionLost(instanceEpoch, connectGeneration, generation, exitState);
     if (groupInfo === null || typeof groupInfo !== 'object') throw new Error('mihomo 没有创建代理组');
     // 防御：selected 正常已被 selectNode/setAllowInsecure/loadState 对齐到
     // activeNodes()，但这里再兜一次，避免把组里不存在的名字 PUT 给内核。
@@ -1943,14 +1979,16 @@ async function connectInternal(epoch, instanceEpoch) {
       : (nodesInUse[0]?.name ?? '');
     if (selectedToUse !== '') {
       await selectOnCore(group, selectedToUse, connectAbort.signal);
-      throwIfCancelled(instanceEpoch, connectGeneration);
+      throwIfConnectionLost(instanceEpoch, connectGeneration, generation, exitState);
     }
     localProxyDispose = await installProxy(mixedPort, configToken);
+    // 先确认这次内核尝试仍有效，再把代理句柄写回共享 runtime；内核在 install
+    // await 期间退出时，failFromCoreExit 已经清理过 runtime，不能把旧句柄写回。
+    throwIfConnectionLost(instanceEpoch, connectGeneration, generation, exitState);
     runtime.proxyDispose = localProxyDispose;
-    throwIfCancelled(instanceEpoch, connectGeneration);
-    // 重载可能正好落在最后几毫秒：此刻 runtime 已被新实例重置，再写
+    // 重载或内核退出可能正好落在最后几毫秒：此刻 runtime 已被重置，再写
     // connected/port 就会造出「已连接但端口全 null」的僵尸状态。
-    throwIfCancelled(instanceEpoch, connectGeneration);
+    throwIfConnectionLost(instanceEpoch, connectGeneration, generation, exitState);
     runtime.connected = true;
     runtime.exitIp = null;
     setPhase('connected');
@@ -1972,8 +2010,22 @@ async function connectInternal(epoch, instanceEpoch) {
     // 同一实例内 disconnect→connect 后，旧尝试也属于过期流程：同样只能清理
     // 自己的局部资源，不能用 teardownRuntime() 动新尝试的 runtime/phase（PR15-03）。
     const superseded = runtime.connectGeneration !== connectGeneration;
-    if (staleInstance || superseded) {
+    const cancelled = runtime.cancelRequested === true;
+    // 内核在连接中退出：failFromCoreExit 已递增 generation 并开始清理/写错误态。
+    // 这次连接只能清理自己的局部资源，不能 teardownRuntime 覆盖它的 error/lastError。
+    const coreLost = coreGeneration !== null
+      && runtime.generation !== coreGeneration
+      && !staleInstance
+      && !superseded
+      && !cancelled;
+    if (staleInstance || superseded || coreLost) {
       await cleanupStaleConnect(localHandle, localAbort, localProxyDispose, configToken);
+      if (coreLost) {
+        // 等 failFromCoreExit 的清理落定（它会写 lastError/phase=error），
+        // 再把本次连接失败原样返回；不能把它改写成“已重新加载/已取消”。
+        await waitForPendingCleanup();
+        throw error;
+      }
       if (superseded && !staleInstance) throw error;
       if (/插件已重新加载/.test(message)) throw error;
       throw new Error(`插件已重新加载，本次连接已作废：${message}`);
@@ -1982,7 +2034,6 @@ async function connectInternal(epoch, instanceEpoch) {
     // 而用户刚刚做的正是「停止」。teardown 已经跑过，这里只需要回到 idle。
     // 注意顺序：必须在 teardownRuntime() 之前读 cancelled —— teardown 会把
     // cancelRequested 再次置 true，先读才能拿到"这次连接是否被用户取消"。
-    const cancelled = runtime.cancelRequested === true;
     // 内核校验失败要让界面知道：coreAvailable 仍是 true（文件确实存在），
     // 但 coreVerified 置 false，避免设置页显示"内核已就绪"却连不上。
     if (!cancelled && /内核完整性校验失败|内核完整性校验无法完成/.test(message)) {
