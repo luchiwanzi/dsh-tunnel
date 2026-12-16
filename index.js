@@ -160,6 +160,12 @@ const runtime = {
   exitState: null,
   proxyDispose: null,
   generation: 0,
+  /**
+   * 连接尝试代号：每次 connectInternal 真正开始（通过入口检查后）递增。
+   * 同一实例内 disconnect→connect 会让旧尝试的收尾与新尝试并存；旧尝试的
+   * catch/收尾只有在代号仍等于自己时才允许改共享 runtime/phase（PR15-03）。
+   */
+  connectGeneration: 0,
   stopping: false,
 };
 
@@ -213,6 +219,21 @@ let stateCommitChain = Promise.resolve();
 let configOwner = null;
 let configChain = Promise.resolve();
 /**
+ * 代理环境变量安装/恢复的跨实例串行链与当前归属令牌。
+ *
+ * 宿主的 installProxyFromEnvironment 会保存安装前的 env、在返回的 dispose 里
+ * 恢复它。旧 dispose 与新 install 并行/乱序时会把新连接刚写好的 http_proxy
+ * 覆盖回 unset（PR15-02）。install/dispose 一律排进 proxyChain，dispose 只有在
+ * 仍持有归属令牌时才执行；apply() 的后台清理也必须进这条链。
+ */
+let proxyChain = Promise.resolve();
+let proxyOwner = null;
+/**
+ * 正在进行的 teardown / 代理清理 / 内核退出收尾；新的 connectInternal 在开始
+ * 新连接前等它落定，不能只看 runtime 字段是否已被同步摘空（PR15-03）。
+ */
+let pendingCleanup = Promise.resolve();
+/**
  * loadState 是否**成功**读过磁盘。
  *
  * 写盘守卫只看 `await ready` 不够：`ready` 把 loadState 的失败也吃掉了（catch
@@ -252,8 +273,9 @@ export const inject = ['webServer', 'connection', 'subprocess', 'tools'];
 
 export function apply(ctx, config = {}) {
   hostContext = ctx;
-  // 本实例代号的旧值：后面按这个代号收掉旧实例的 config.yaml 归属。
-  const staleInstanceEpoch = stateEpoch;
+  // 上一实例真正拥有的 config 归属（方案 B）：启动/重载只收掉这个精确
+  // token 对应的文件；无主（可能是用户手动放置）的 config 不在启动时删。
+  const staleConfigOwner = configOwner;
   // 内核路径：插件配置优先，其次 DSH_TUNNEL_CORE_PATH 环境变量。
   // README 与校验失败提示里都把环境变量写成兜底出路，这里必须真的读取它，
   // 否则用户照做无效 —— 之前它只出现在文案里，从未被 process.env 读过。
@@ -273,10 +295,21 @@ export function apply(ctx, config = {}) {
   // abort 请求、终止进程，再让代理清理在后台自己跑完。
   const staleCore = runtime.coreHandle;
   const staleCoreAbort = runtime.coreAbort;
+  const staleConnectAbort = runtime.connectAbort;
   const staleProxyDispose = runtime.proxyDispose;
+  const staleProxyOwner = proxyOwner;
   if (staleCoreAbort !== null) {
     try {
       staleCoreAbort.abort();
+    } catch {
+      // 旧请求可能已经结束。
+    }
+  }
+  // 旧 geodata 下载 / 配置自检（-t）/ 内核下载都挂在 connectAbort 上：apply 必须
+  // 同步中止它，否则重载后旧子进程还会继续运行并用旧结论污染新实例（PR15-04）。
+  if (staleConnectAbort !== null) {
+    try {
+      staleConnectAbort.abort();
     } catch {
       // 旧请求可能已经结束。
     }
@@ -289,7 +322,14 @@ export function apply(ctx, config = {}) {
     }
   }
   if (typeof staleProxyDispose === 'function') {
-    void Promise.resolve().then(() => staleProxyDispose()).catch(() => {});
+    // 代理清理必须进 proxyChain 并登记到 pendingCleanup：后台执行，但新
+    // connect 的 install 必须等它落定，旧 dispose 不能恢复掉新连接的 env（PR15-02）。
+    trackCleanup(disposeProxyLease(staleProxyDispose, staleProxyOwner));
+  }
+  if (staleCore !== null) {
+    // 旧内核正在退出时，新连接不能立刻开跑：等待它退出（有上限）后再启动，
+    // 避免旧 teardown/崩溃收尾与新连接交错改共享字段（PR15-03）。
+    trackCleanup(withTimeout(Promise.resolve().then(() => staleCore.waitForExit()).catch(() => {}), 4_000));
   }
   // 旧内核即使已 terminate，config.yaml 里仍有节点凭据和 api secret。清理
   // 不再看「有没有 core/proxy 句柄」：连接在 writeConfig 之后、spawn 之前
@@ -316,6 +356,7 @@ export function apply(ctx, config = {}) {
   runtime.coreAbort = null;
   runtime.connectAbort = null;
   runtime.cancelRequested = false;
+  runtime.connectGeneration += 1;
   // 每个实例都从 0 重新计数：漏了这一行，上一个实例留下的大代号会让本实例
   // 入队的连接一开跑就"代号不匹配"，自动连接永远连不上。
   runtime.userDisconnectEpoch = 0;
@@ -353,10 +394,12 @@ export function apply(ctx, config = {}) {
   // 旧实例排在 saveChain 上的写盘任务从这里开始作废：重载后的 state 还是空的，
   // 让它们照常执行就是用空状态覆盖磁盘（见 stateEpoch）。
   stateEpoch += 1;
-  // 旧实例的 config.yaml 归属清理：无论旧实例是否还持有内核/代理句柄，只要
-  // 文件归它所有就必须清掉；条件在 configChain 任务执行时按 configOwner 复核，
-  // 所以即使新实例已经/将会写入配置，也只会删旧 epoch 的文件。
-  void removeConfigForEpoch(staleInstanceEpoch).catch(() => {});
+  // 方案 B 的取舍：apply()/reload 只清理上一实例真正拥有的 config.yaml；
+  // configOwner===null 的无主文件（可能是用户手动放置，或上次异常退出遗留）
+  // 不在启动/重载时自动删除，等用户显式 clear/disconnect 或 shutdown 清理。
+  if (staleConfigOwner !== null) {
+    void removeConfigIfOwner(staleConfigOwner).catch(() => {});
+  }
   // 本实例的代号：ready / 定时器 / 连接 / 探测都带上它，旧实例的迟到任务
   // 不能对着新实例的 runtime 继续跑（见 connectInternal 的 assertCurrent）。
   const instanceEpoch = stateEpoch;
@@ -390,7 +433,7 @@ export function apply(ctx, config = {}) {
     });
 
   ctx.effect(
-    () => ctx.webServer.register({ kind: 'exact', path: API_PATH, handler: (req, res, peer) => handleApi(ctx, req, res, peer) }),
+    () => ctx.webServer.register({ kind: 'exact', path: API_PATH, handler: (req, res, peer) => handleApi(ctx, req, res, peer, instanceEpoch) }),
     'tunnel: management API',
   );
 
@@ -440,16 +483,19 @@ export function apply(ctx, config = {}) {
         async execute(args, exec) {
           await ready;
           exec.signal.throwIfAborted();
+          // 工具定义属于注册它的那个实例：重载后旧的工具注册条目不能再对新实例
+          // 执行写操作（PR15-01）。
+          if (instanceEpoch !== stateEpoch) throw staleOperationError();
           const action = typeof args?.action === 'string' ? args.action : '';
           if (action === 'status') return { ok: true, message: statusMessage() };
           if (action === 'subscribe') {
             if (typeof args?.url !== 'string' || args.url.trim() === '') throw new Error('subscribe 需要 url 参数');
-            await enqueue(() => updateSubscription(args.url));
+            await enqueue(() => updateSubscription(args.url, instanceEpoch), instanceEpoch);
             return { ok: true, message: statusMessage() };
           }
           if (action === 'import') {
             if (typeof args?.content !== 'string' || args.content.trim() === '') throw new Error('import 需要 content 参数');
-            await enqueue(() => importSubscription(args.content));
+            await enqueue(() => importSubscription(args.content, instanceEpoch), instanceEpoch);
             return { ok: true, message: statusMessage() };
           }
           if (action === 'connect') {
@@ -459,8 +505,7 @@ export function apply(ctx, config = {}) {
             // 与 HTTP dispatch / 自动连接同口径：实例代号也必须在入队时快照并
             // 随闭包带入；漏传会让 throwIfCancelled 与 catch 的 stale 判定把
             // undefined 当成另一个实例（ISSUE-01：旧连接越过重载、错误文案被改写）。
-            const instanceEpoch = stateEpoch;
-            await enqueue(() => connectInternal(epoch, instanceEpoch));
+            await enqueue(() => connectInternal(epoch, instanceEpoch), instanceEpoch, '插件已重新加载，本次连接已作废');
             return { ok: true, message: statusMessage() };
           }
           if (action === 'disconnect') {
@@ -470,7 +515,7 @@ export function apply(ctx, config = {}) {
           }
           if (action === 'select') {
             if (typeof args?.node !== 'string' || args.node.trim() === '') throw new Error('select 需要 node 参数');
-            await enqueue(() => selectNode(args.node));
+            await enqueue(() => selectNode(args.node, instanceEpoch), instanceEpoch);
             return { ok: true, message: statusMessage() };
           }
           if (action === 'test') {
@@ -669,7 +714,10 @@ function serializeState(overrides) {
  */
 function saveState(options = {}) {
   const replace = options.replace === true;
-  const epoch = stateEpoch;
+  // 写盘任务必须带上调用方入队时捕获的实例代号：执行时才读 stateEpoch 会让
+  // 旧队列任务冒用新实例身份通过守卫（PR15-01/06）。
+  const epoch = options.epoch ?? stateEpoch;
+  if (typeof epoch !== 'number') throw new Error('state 写盘缺少实例代号');
   const run = saveChain.then(async () => {
     await ready;
     if (epoch !== stateEpoch) throw new Error('插件已重新加载，本次状态写入已作废');
@@ -794,6 +842,11 @@ async function writeConfigOwned(token, text) {
     if (token === null || typeof token !== 'object' || token.epoch !== stateEpoch) {
       throw new Error('插件已重新加载，本次连接已作废');
     }
+    // 同一实例内 disconnect 也会让排队中的旧 connect 的写 config 任务作废：
+    // 只比实例代号不够（PR15-01/03：旧任务不能冒用同一实例的新尝试身份）。
+    if (token.stopEpoch !== undefined && token.stopEpoch !== runtime.userDisconnectEpoch) {
+      throw cancelledError();
+    }
     // 先登记归属再写：写文件的 await 期间若发生重载，apply() 凭这份归属排队
     // 删除；写完后删除任务排在写入之后执行，不会留下半截/旧实例的凭据文件。
     configOwner = token;
@@ -801,11 +854,23 @@ async function writeConfigOwned(token, text) {
   });
 }
 
-/** 仅当 config.yaml 仍归指定实例代号所有时才删除。 */
-async function removeConfigForEpoch(epoch) {
+/**
+ * 清理属于本实例（或无人认领的遗留）config.yaml；绝不删除另一个实例 epoch 的配置。
+ * 用于 clear / apply 旧实例清理等整实例级别的清理（PR15-05）。
+ */
+async function removeConfigForCleanup(epoch) {
   return enqueueConfigTask(async () => {
-    if (configOwner === null || configOwner.epoch !== epoch) return false;
+    if (configOwner !== null && configOwner.epoch !== epoch) return false;
     configOwner = null;
+    await removeConfig();
+    return true;
+  });
+}
+
+/** 仅当 config.yaml 无主（上一次进程崩溃/强退遗留）时删除。 */
+async function removeConfigIfUnowned() {
+  return enqueueConfigTask(async () => {
+    if (configOwner !== null) return false;
     await removeConfig();
     return true;
   });
@@ -819,6 +884,67 @@ async function removeConfigIfOwner(token) {
     await removeConfig();
     return true;
   });
+}
+
+/**
+ * teardown / failFromCoreExit 的配置清理：按启动清理时捕获的归属判定。
+ * - 捕获到属于本实例的 token：只删这个精确尝试的配置（同实例新尝试不受影响）；
+ * - 捕获时无主（configOwner===null）：清理遗留文件，但执行时若已有新写入则跳过；
+ * - 捕获到别的 epoch 的 token：不碰。
+ */
+async function removeConfigForTeardown(epoch, ownerAtStart) {
+  if (ownerAtStart !== null) {
+    if (ownerAtStart.epoch !== epoch) return false;
+    return removeConfigIfOwner(ownerAtStart);
+  }
+  return removeConfigIfUnowned();
+}
+
+/** 把一段异步收尾登记为「正在进行」，新连接开始前会等它完成（PR15-03）。 */
+function trackCleanup(promise) {
+  const tracked = Promise.resolve(promise).catch(() => {});
+  pendingCleanup = pendingCleanup.then(() => tracked, () => tracked);
+  return tracked;
+}
+
+/** 等待所有已登记的 teardown / 代理 / 内核退出收尾落定。 */
+function waitForPendingCleanup() {
+  return pendingCleanup;
+}
+
+/** 代理 install/dispose 跨实例串行提交（PR15-02）。链不能随 apply 重置。 */
+function enqueueProxyTask(task) {
+  const run = proxyChain.then(task, task);
+  proxyChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+/**
+ * 只有仍持有归属令牌的 dispose 才允许恢复环境变量。
+ * ownerToken 为 null 表示测试/旧式遗留的可清理句柄（C7 注入），仍照常执行。
+ */
+function disposeProxyLease(dispose, ownerToken = null) {
+  return enqueueProxyTask(async () => {
+    if (ownerToken !== null) {
+      // 归属已被别的 install/dispose 接管：旧 dispose 不能再动 env。
+      if (proxyOwner !== ownerToken) return false;
+      proxyOwner = null;
+    }
+    try {
+      await dispose();
+    } catch {
+      // 代理清理尽力而为。
+    }
+    return true;
+  });
+}
+
+function staleOperationError() {
+  return new Error('插件已重新加载，本次操作已作废');
+}
+
+function assertInstanceCurrent(instanceEpoch) {
+  if (instanceEpoch !== stateEpoch) throw staleOperationError();
 }
 
 function isStoredNode(node) {
@@ -1010,8 +1136,9 @@ function connectionRejection(ctx, req) {
   }
 }
 
-async function handleApi(ctx, req, res, peer) {
+async function handleApi(ctx, req, res, peer, instanceEpoch = stateEpoch) {
   try {
+    if (instanceEpoch !== stateEpoch) throw staleOperationError();
     // 新版本 WebServer 已把准入后的 Peer 传进来；旧版本没有 Peer，才在这里补做准入。
     if (peer === undefined) {
       const rejection = connectionRejection(ctx, req);
@@ -1054,7 +1181,9 @@ async function handleApi(ctx, req, res, peer) {
     }
 
     await ready;
-    const result = await dispatch(message.action, message);
+    // ready 的 await 期间可能发生热重载（旧 handler 仍被宿主握在手里）。
+    if (instanceEpoch !== stateEpoch) throw staleOperationError();
+    const result = await dispatch(message.action, message, instanceEpoch);
     sendJson(res, 200, { ok: true, ...result });
   } catch (error) {
     if (!res.headersSent) {
@@ -1066,30 +1195,30 @@ async function handleApi(ctx, req, res, peer) {
   }
 }
 
-async function dispatch(action, message) {
+async function dispatch(action, message, instanceEpoch = stateEpoch) {
+  if (instanceEpoch !== stateEpoch) throw staleOperationError();
   if (action === 'state') return { state: publicState() };
   if (action === 'subscribe') {
     // 掩码串是展示用的，拿它去请求只会拿到 401，然后报一句与真相无关的错。
     if (typeof message.url === 'string' && message.url.includes('***')) {
       throw new Error('订阅链接是脱敏后的展示值，请重新填写完整链接');
     }
-    await enqueue(() => updateSubscription(String(message.url ?? '')));
+    await enqueue(() => updateSubscription(String(message.url ?? ''), instanceEpoch), instanceEpoch);
     return { state: publicState() };
   }
   if (action === 'import') {
-    await enqueue(() => importSubscription(String(message.content ?? '')));
+    await enqueue(() => importSubscription(String(message.content ?? ''), instanceEpoch), instanceEpoch);
     return { state: publicState() };
   }
   if (action === 'clear') {
-    await enqueue(clearSubscription);
+    await enqueue(() => clearSubscription(instanceEpoch), instanceEpoch);
     return { state: publicState() };
   }
   if (action === 'connect') {
     // 把入队这一刻的取消代号与实例代号一起带上：排队期间用户点了断开，或插件
     // 发生了热重载，这条任务就该作废（重载后 stateEpoch 已经递增）。
     const epoch = runtime.userDisconnectEpoch;
-    const instanceEpoch = stateEpoch;
-    await enqueue(() => connectInternal(epoch, instanceEpoch));
+    await enqueue(() => connectInternal(epoch, instanceEpoch), instanceEpoch, '插件已重新加载，本次连接已作废');
     return { state: publicState() };
   }
   if (action === 'disconnect') {
@@ -1098,7 +1227,7 @@ async function dispatch(action, message) {
     return { state: publicState() };
   }
   if (action === 'select') {
-    await enqueue(() => selectNode(String(message.name ?? '')));
+    await enqueue(() => selectNode(String(message.name ?? ''), instanceEpoch), instanceEpoch);
     return { state: publicState() };
   }
   if (action === 'latency') {
@@ -1114,15 +1243,16 @@ async function dispatch(action, message) {
     // 状态页的名单与内核实际分流不一致。与 setIpv6 一样要求先断开。
     if (runtime.connected) throw new Error('请先断开连接，再修改直连名单');
     await enqueue(async () => {
+      assertInstanceCurrent(instanceEpoch);
       // 入队前的检查可能已经过期：排队期间 connect 可能连上了。
       if (runtime.connected) throw new Error('请先断开连接，再修改直连名单');
       const previous = Array.isArray(state.directHosts) ? state.directHosts : [];
       const next = sanitizeDirectHosts(message.directHosts);
       if (next.join('\n') !== previous.join('\n')) {
         state.directHosts = next;
-        await saveState();
+        await saveState({ epoch: instanceEpoch });
       }
-    });
+    }, instanceEpoch);
     return { state: publicState() };
   }
   if (action === 'setAllowInsecure') {
@@ -1130,6 +1260,7 @@ async function dispatch(action, message) {
     // 回退到「内核并未切换到的节点」，出口 IP 还是旧节点的结论（A1）。
     if (runtime.connected) throw new Error('请先断开连接，再修改「允许不安全节点」');
     await enqueue(async () => {
+      assertInstanceCurrent(instanceEpoch);
       if (runtime.connected) throw new Error('请先断开连接，再修改「允许不安全节点」');
       const next = message.allowInsecure === true;
       if (next !== state.allowInsecure) {
@@ -1143,9 +1274,9 @@ async function dispatch(action, message) {
         // 若不在这里回退，连接时会把内核不认识的名字 PUT 给代理组而失败。
         const usable = activeNodes();
         if (!usable.some((node) => node.name === state.selected)) state.selected = usable[0]?.name ?? '';
-        await saveState();
+        await saveState({ epoch: instanceEpoch });
       }
-    });
+    }, instanceEpoch);
     return { state: publicState() };
   }
   if (action === 'setAutoConnect') {
@@ -1155,7 +1286,7 @@ async function dispatch(action, message) {
     // 用户勾了一下，界面没反应，1 秒后磁盘还是旧值；更糟的是「关掉自动连接
     // 后退出」，请求还在队列里没落盘，重启又按旧值连上了。
     // 与之相对，setIpv6 必须排队：它要和正在跑的内核保持一致。
-    await rememberAutoConnect(message.autoConnect === true);
+    await rememberAutoConnect(message.autoConnect === true, instanceEpoch);
     return { state: publicState() };
   }
   if (action === 'setIpv6') {
@@ -1163,21 +1294,29 @@ async function dispatch(action, message) {
     // 正在跑的内核却还是关的，是最难查的那种不一致。
     if (runtime.connected) throw new Error('请先断开连接，再修改 IPv6 设置');
     await enqueue(async () => {
+      assertInstanceCurrent(instanceEpoch);
       // 排队期间 connect 可能已经完成，入队前的检查这时已经过期。
       if (runtime.connected) throw new Error('请先断开连接，再修改 IPv6 设置');
       const next = message.ipv6 === true;
       if (next !== state.ipv6) {
         state.ipv6 = next;
-        await saveState();
+        await saveState({ epoch: instanceEpoch });
       }
-    });
+    }, instanceEpoch);
     return { state: publicState() };
   }
   throw new Error(`未知操作：${action}`);
 }
 
-function enqueue(task) {
-  const run = taskQueue.then(task, task);
+function enqueue(task, instanceEpoch = stateEpoch, staleMessage = '插件已重新加载，本次操作已作废') {
+  // 旧 taskQueue 上的闭包在重载后仍会执行：入队时快照的实例代号必须在任务
+  // 真正开跑前复核，否则 import/clear/select 等非 connect 动作会以新实例身份
+  // 改 state/写盘/删 config（PR15-01）。重置 taskQueue 不等于取消旧任务。
+  const guarded = async () => {
+    if (instanceEpoch !== stateEpoch) throw new Error(staleMessage);
+    return task();
+  };
+  const run = taskQueue.then(guarded, guarded);
   taskQueue = run.catch(() => {});
   return run;
 }
@@ -1190,7 +1329,7 @@ function cancelledError(message = '连接已取消') {
 }
 
 /** 连接流程每一步后调用：用户断开或插件重载时立刻停手。 */
-function throwIfCancelled(instanceEpoch) {
+function throwIfCancelled(instanceEpoch, connectGeneration = undefined) {
   if (runtime.disposed) throw new Error('插件已卸载');
   // 热重载后旧实例的连接必须作废：新实例已经重置了 runtime/state，旧流程再
   // 继续跑会往新实例上写（重载落在连接收尾几毫秒就会造出 connected=true 但
@@ -1199,6 +1338,11 @@ function throwIfCancelled(instanceEpoch) {
   // 就等于把整套实例代际保护关掉（ISSUE-01 的根因）。
   if (instanceEpoch !== stateEpoch) {
     throw new Error('插件已重新加载，本次连接已作废');
+  }
+  // 同一实例内 disconnect→connect 会让旧连接变成被新尝试接管的过期流程：
+  // 不能继续推进、也不能在 catch 里 teardown 新尝试的 runtime（PR15-03）。
+  if (connectGeneration !== undefined && runtime.connectGeneration !== connectGeneration) {
+    throw cancelledError('连接已被新的连接请求接管');
   }
   // 只看 cancelRequested：connectAbort 会被 teardown 置 null，靠它判断
   // 会让取消之后的检查全部失效。
@@ -1217,19 +1361,20 @@ function throwIfCancelled(instanceEpoch) {
  *
  * 返回一个 `{ status, headers, body }` 形状的对象，与 `fetch` 的消费方式一致。
  */
-async function fetchSubscription(initialUrl) {
+async function fetchSubscription(initialUrl, signal = undefined) {
   let current = initialUrl;
   const visited = new Set([normalizeForVisit(initialUrl)]);
   for (let hop = 0; ; hop += 1) {
     const target = await assertSafeTarget(current);
     // 同一域名可能返回多条地址，只有部分可达（常见：IPv6 无路由）。回退是安全的
     // —— 列表里每一条都已通过守卫，不是「重试到能用为止」。
+    const timeoutSignal = AbortSignal.timeout(30_000);
     const response = await pinnedFetchAny(current, target.addresses, {
       headers: {
         'user-agent': 'clash.meta/1.19.33',
         accept: 'text/yaml,text/plain,application/yaml,*/*',
       },
-      signal: AbortSignal.timeout(30_000),
+      signal: signal === undefined ? timeoutSignal : AbortSignal.any([timeoutSignal, signal]),
     });
     const status = response.statusCode ?? 0;
     if (status >= 300 && status < 400) {
@@ -1292,14 +1437,15 @@ function maskSubscriptionUrl(rawUrl) {
   }
 }
 
-async function updateSubscription(rawUrl) {
+async function updateSubscription(rawUrl, instanceEpoch = stateEpoch, signal = undefined) {
+  assertInstanceCurrent(instanceEpoch);
   if (runtime.connected) throw new Error('请先断开连接，再更新订阅');
   const url = rawUrl.trim();
   if (url === '') throw new Error('请输入订阅链接');
   if (url.length > 4096) throw new Error('订阅链接过长');
   // A node URI (vless://, ss://, …) is a single proxy, not a fetchable URL.
   // Route it through the local parser so pasting a share link just works.
-  if (NODE_URI.test(url)) return importSubscription(url);
+  if (NODE_URI.test(url)) return importSubscription(url, instanceEpoch);
   let parsed;
   try {
     parsed = new URL(url);
@@ -1314,15 +1460,19 @@ async function updateSubscription(rawUrl) {
 
   let response;
   try {
-    response = await fetchSubscription(parsed);
+    response = await fetchSubscription(parsed, signal);
   } catch (error) {
     throw new Error(`获取订阅失败：${errorMessage(error).split(url).join('<订阅链接>')}`);
   }
+  assertInstanceCurrent(instanceEpoch);
+  if (signal?.aborted === true) throw cancelledError();
   if (response.status < 200 || response.status >= 300) {
     throw new Error(`订阅地址返回 HTTP ${response.status}`);
   }
   if (response.body === null) throw new Error('订阅地址没有返回内容');
-  const body = await readCapped(response.body, MAX_SUBSCRIPTION_BYTES, '订阅内容');
+  const body = await readCapped(response.body, MAX_SUBSCRIPTION_BYTES, '订阅内容', undefined, signal);
+  assertInstanceCurrent(instanceEpoch);
+  if (signal?.aborted === true) throw cancelledError();
   if (body.trim().startsWith('<')) throw new Error('订阅地址返回了网页而不是节点配置，请检查链接是否需要 Clash UA 或已过期');
 
   let result;
@@ -1338,7 +1488,7 @@ async function updateSubscription(rawUrl) {
     // not a WHATWG `Headers` — so there is no `.get()` here. Reading it by key is
     // the only correct form; calling `.get()` threw on every successful update.
     userinfo: parseUserinfo(response.headers['subscription-userinfo']) ?? state.userinfo,
-  });
+  }, instanceEpoch);
 }
 
 /**
@@ -1346,7 +1496,8 @@ async function updateSubscription(rawUrl) {
  * has no URL to update from, so the stored URL is cleared and the cached nodes
  * become the source of truth.
  */
-async function importSubscription(rawContent) {
+async function importSubscription(rawContent, instanceEpoch = stateEpoch) {
+  assertInstanceCurrent(instanceEpoch);
   if (runtime.connected) throw new Error('请先断开连接，再导入配置');
   const content = String(rawContent ?? '');
   if (content.trim() === '') throw new Error('请粘贴 Clash YAML 或节点列表');
@@ -1361,10 +1512,11 @@ async function importSubscription(rawContent) {
   } catch (error) {
     throw new Error(errorMessage(error));
   }
-  return applySubscription(result, { url: '', userinfo: null });
+  return applySubscription(result, { url: '', userinfo: null }, instanceEpoch);
 }
 
-async function applySubscription(result, options) {
+async function applySubscription(result, options, instanceEpoch = stateEpoch) {
+  assertInstanceCurrent(instanceEpoch);
   state.subscriptionUrl = options.url;
   state.nodes = result.nodes;
   state.hosts = result.hosts ?? {};
@@ -1379,13 +1531,15 @@ async function applySubscription(result, options) {
   runtime.lastError = null;
   // 完整的新订阅数据：写的就是刚刚解析出来的全部内容，不依赖读没读出来磁盘。
   // 这也是「state.json 损坏」之后用户能自救的路径之一，必须放行。
-  await saveState({ replace: true });
+  await saveState({ replace: true, epoch: instanceEpoch });
+  assertInstanceCurrent(instanceEpoch);
   // 自救之后别再停在「读取失败」上：数据已经是可用的了。
   if (runtime.phase === 'error') setPhase('idle');
   return publicState();
 }
 
-async function clearSubscription() {
+async function clearSubscription(instanceEpoch = stateEpoch) {
+  assertInstanceCurrent(instanceEpoch);
   if (runtime.connected) throw new Error('请先断开连接，再删除订阅');
   state = {
     subscriptionUrl: '',
@@ -1407,11 +1561,13 @@ async function clearSubscription() {
     autoConnect: state.autoConnect === true,
   };
   runtime.lastError = null;
-  // 只删本实例拥有的 config；不能干掉另一个实例刚写入的凭据文件。
-  await removeConfigForEpoch(stateEpoch);
+  // 删除本实例拥有的 config，或清理无主遗留文件；不能干掉别的实例刚写入的。
+  await removeConfigForCleanup(instanceEpoch);
+  assertInstanceCurrent(instanceEpoch);
   // 用户明确要「清空」，落盘的就是清空后的完整状态：放行。
   // 读不出来磁盘时它同样可用 —— 否则用户被损坏的 state.json 锁死，连删订阅都做不到。
-  await saveState({ replace: true });
+  await saveState({ replace: true, epoch: instanceEpoch });
+  assertInstanceCurrent(instanceEpoch);
   // 清空也是一次自救：磁盘已经能写、状态已经可用，不该继续显示「读取失败」。
   if (runtime.phase === 'error') setPhase('idle');
   return publicState();
@@ -1426,7 +1582,8 @@ async function clearSubscription() {
  *
  * @param {boolean} next
  */
-async function rememberAutoConnect(next) {
+async function rememberAutoConnect(next, instanceEpoch = stateEpoch) {
+  assertInstanceCurrent(instanceEpoch);
   const value = next === true;
   // 读盘失败时 state 停在默认值 false：若不先拦，`setAutoConnect(false)` 会命中
   // 下面的「同值早退」直接回 ok:true，而磁盘一个字节都没动，同一个 API 对
@@ -1465,7 +1622,7 @@ async function rememberAutoConnect(next) {
   //
   // 所以写和提交放在**同一个链任务**里：下一条写入一定在提交之后才取快照。
   // 写失败时内存从未改变，不需要回滚，三份状态（界面/内存/磁盘）天然一致。
-  const epoch = stateEpoch;
+  const epoch = instanceEpoch;
   /** @type {{ value: boolean, promise: Promise<void> }} */
   const entry = { value, promise: undefined };
   const run = saveChain.then(async () => {
@@ -1539,7 +1696,7 @@ function scheduleAutoConnect(instanceEpoch) {
     // 走 enqueue：自动连接与用户点击共用同一条串行队列，不会两个内核
     // 同时被拉起来。定时器里也把 apply() 传入的 instanceEpoch 带上：检查
     // 通过到任务真正开跑之间还隔着队列，期间重载同样必须作废。
-    enqueue(() => connectInternal(epoch, instanceEpoch)).catch((error) => {
+    enqueue(() => connectInternal(epoch, instanceEpoch), instanceEpoch, '插件已重新加载，本次连接已作废').catch((error) => {
       // 启动期没有界面可弹窗，只落日志；状态页仍会显示 lastError。
       const logger = hostContext?.logger;
       const message = errorMessage(error);
@@ -1562,12 +1719,21 @@ async function connectInternal(epoch, instanceEpoch) {
     throw new Error('插件已重新加载，本次连接已作废');
   }
   if (typeof epoch === 'number' && epoch !== runtime.userDisconnectEpoch) throw cancelledError();
+  // 这次连接尝试的代号：同一实例内 disconnect→connect 时旧尝试会变成过期流程。
+  const connectGeneration = ++runtime.connectGeneration;
+  // 等上一轮 teardown/代理/内核退出收尾完全落定再开始新连接（PR15-03）。
+  await waitForPendingCleanup();
+  if (instanceEpoch !== stateEpoch) {
+    throw new Error('插件已重新加载，本次连接已作废');
+  }
+  if (typeof epoch === 'number' && epoch !== runtime.userDisconnectEpoch) throw cancelledError();
   if (runtime.connected) return publicState();
   if (runtime.proxyDispose !== null || runtime.coreHandle !== null) await teardownRuntime();
   // teardownRuntime 可能等过代理清理/内核退出（最长数秒），期间发生热重载时
   // 旧流程必须在此停手，不能继续改新实例的 runtime.phase/connectAbort（ISSUE-05）。
   // 这里只查实例代号：teardown 自身会把 cancelRequested 置 true，那不是用户取消。
   if (instanceEpoch !== stateEpoch) throw new Error('插件已重新加载，本次连接已作废');
+  if (runtime.connectGeneration !== connectGeneration) throw cancelledError('连接已被新的连接请求接管');
   // teardown 期间用户可能点了断开：入队时的代号已经过期，不能继续连（C7）。
   if (typeof epoch === 'number' && epoch !== runtime.userDisconnectEpoch) throw cancelledError();
 
@@ -1575,19 +1741,21 @@ async function connectInternal(epoch, instanceEpoch) {
   // 的重载）。热重载（apply 重入）后 stateEpoch 变化：旧实例的连接不能继续往
   // 新实例的 runtime/state 上写，所有 await 之后都要复查一次。
   // 自己拉起的资源先记在局部：stale 收尾时只能清自己，不能碰新实例。
-  const configToken = { epoch: instanceEpoch };
+  const configToken = { epoch: instanceEpoch, stopEpoch: epoch };
   let localHandle = null;
   let localAbort = null;
   let localProxyDispose = null;
 
   runtime.lastError = null;
-  runtime.connectAbort = new AbortController();
+  const connectAbort = new AbortController();
+  runtime.connectAbort = connectAbort;
   runtime.cancelRequested = false;
   setPhase('preparing');
   try {
     if (state.nodes.length === 0) {
       if (state.subscriptionUrl === '') throw new Error('请先在设置中填写订阅链接');
-      await updateSubscription(state.subscriptionUrl);
+      await updateSubscription(state.subscriptionUrl, instanceEpoch, connectAbort.signal);
+      throwIfCancelled(instanceEpoch, connectGeneration);
     }
     if (state.nodes.length === 0) throw new Error('订阅中没有可用节点');
     // 有节点但全被安全策略隐藏时，建出来的配置是空的。这种情况必须说清楚
@@ -1601,9 +1769,14 @@ async function connectInternal(epoch, instanceEpoch) {
     // 「由你自己对这份二进制负责」谎报成「插件校验过了」。留 null 表示未校验，
     // 前端据此区分「校验通过」与「自定义内核、未校验」两种状态。
     const customCore = typeof configuredCorePath === 'string' && configuredCorePath.trim() !== '';
-    const corePath = await ensureCore(configuredCorePath, () => setPhase('downloading'));
+    const corePath = await ensureCore(
+      configuredCorePath,
+      () => setPhase('downloading'),
+      { signal: connectAbort.signal },
+    );
+    // 先查实例代号再写 runtime，否则旧流程会在重载后覆盖新实例的 coreVerified。
+    throwIfCancelled(instanceEpoch, connectGeneration);
     runtime.coreVerified = customCore ? null : true;
-    throwIfCancelled(instanceEpoch);
 
     // The China-direct rules reference GeoSite.dat and GeoIP.dat. A rule whose
     // database is missing stops the core from starting at all, so the databases
@@ -1614,9 +1787,9 @@ async function connectInternal(epoch, instanceEpoch) {
         const logger = hostContext?.logger;
         if (logger && typeof logger.info === 'function') logger.info('tunnel: ' + message);
       },
-      signal: runtime.connectAbort?.signal,
+      signal: connectAbort.signal,
     });
-    throwIfCancelled(instanceEpoch);
+    throwIfCancelled(instanceEpoch, connectGeneration);
     const cnDirect = missingGeodata.length === 0;
     let geodataNote = null;
     if (!cnDirect) {
@@ -1641,6 +1814,7 @@ async function connectInternal(epoch, instanceEpoch) {
     }
 
     const { mixedPort, apiPort } = await allocatePorts();
+    throwIfCancelled(instanceEpoch, connectGeneration);
     const secret = randomBytes(24).toString('hex');
     const nodesInUse = activeNodes();
     // 未启用 IPv6 时，server 是 IPv6 字面量的节点在收发第一个字节前就会被
@@ -1659,9 +1833,12 @@ async function connectInternal(epoch, instanceEpoch) {
     // 清理结果先落盘：后面 resolve / buildConfig 失败或用户取消时，旧提示
     // 不能因为"没走到成功路径"而复活。
     const warningsAfterCleanup = state.warnings.join('\n');
-    if (warningsAfterCleanup !== warningsBefore) await saveState();
+    if (warningsAfterCleanup !== warningsBefore) {
+      await saveState({ epoch: instanceEpoch });
+      throwIfCancelled(instanceEpoch, connectGeneration);
+    }
     const { hosts, pinned } = await resolveProxyServers(nodesInUse, state.hosts);
-    throwIfCancelled(instanceEpoch);
+    throwIfCancelled(instanceEpoch, connectGeneration);
     const { text, group, droppedEncryption } = buildConfig(nodesInUse, {
       mixedPort,
       apiPort,
@@ -1684,25 +1861,29 @@ async function connectInternal(epoch, instanceEpoch) {
       state.warnings = addConnectWarning(state.warnings, note);
     }
     // 追加了丢弃提示才需要再落一次盘。
-    if (state.warnings.join('\n') !== warningsAfterCleanup) await saveState();
+    if (state.warnings.join('\n') !== warningsAfterCleanup) {
+      await saveState({ epoch: instanceEpoch });
+      throwIfCancelled(instanceEpoch, connectGeneration);
+    }
     await writeConfigOwned(configToken, text);
+    throwIfCancelled(instanceEpoch, connectGeneration);
     const pinNote = describePinned(pinned);
     if (pinNote !== '') {
       const logger = hostContext?.logger;
       if (logger && typeof logger.info === 'function') logger.info('tunnel: ' + pinNote);
     }
-    throwIfCancelled(instanceEpoch);
+    throwIfCancelled(instanceEpoch, connectGeneration);
 
     // Check the file with the core's own parser before starting it for real.
     // This is where a bad node is caught while the node list is still in hand:
     // the core reports "proxy 3: ..." by index only, and by the time that
     // reaches the settings page the connection has already failed and the user
     // has no way to tell which of two hundred nodes is the one to delete.
-    const diagnosis = await diagnoseConfig(corePath, nodesInUse);
+    const diagnosis = await diagnoseConfig(corePath, nodesInUse, instanceEpoch, connectAbort.signal);
     // The check is interruptible now, so a Disconnect during it has to stop the
     // connect here. Without this the flow would carry on and start a core the
     // user has just asked to shut down.
-    throwIfCancelled(instanceEpoch);
+    throwIfCancelled(instanceEpoch, connectGeneration);
     if (diagnosis !== null) throw new Error(diagnosis);
 
     const abort = new AbortController();
@@ -1751,10 +1932,10 @@ async function connectInternal(epoch, instanceEpoch) {
       });
 
     const version = await waitForCore(apiPort, secret, exitState);
-    throwIfCancelled(instanceEpoch);
+    throwIfCancelled(instanceEpoch, connectGeneration);
     runtime.coreVersion = typeof version.version === 'string' ? version.version : CORE_VERSION;
     const groupInfo = await waitForGroup(apiPort, secret, group, exitState);
-    throwIfCancelled(instanceEpoch);
+    throwIfCancelled(instanceEpoch, connectGeneration);
     if (groupInfo === null || typeof groupInfo !== 'object') throw new Error('mihomo 没有创建代理组');
     // 防御：selected 正常已被 selectNode/setAllowInsecure/loadState 对齐到
     // activeNodes()，但这里再兜一次，避免把组里不存在的名字 PUT 给内核。
@@ -1762,13 +1943,15 @@ async function connectInternal(epoch, instanceEpoch) {
       ? state.selected
       : (nodesInUse[0]?.name ?? '');
     if (selectedToUse !== '') {
-      await selectOnCore(group, selectedToUse);
+      await selectOnCore(group, selectedToUse, connectAbort.signal);
+      throwIfCancelled(instanceEpoch, connectGeneration);
     }
-    localProxyDispose = await installProxy(mixedPort, instanceEpoch);
-    throwIfCancelled(instanceEpoch);
+    localProxyDispose = await installProxy(mixedPort, configToken);
+    runtime.proxyDispose = localProxyDispose;
+    throwIfCancelled(instanceEpoch, connectGeneration);
     // 重载可能正好落在最后几毫秒：此刻 runtime 已被新实例重置，再写
     // connected/port 就会造出「已连接但端口全 null」的僵尸状态。
-    throwIfCancelled(instanceEpoch);
+    throwIfCancelled(instanceEpoch, connectGeneration);
     runtime.connected = true;
     runtime.exitIp = null;
     setPhase('connected');
@@ -1786,8 +1969,13 @@ async function connectInternal(epoch, instanceEpoch) {
     // 旧实例的连接收尾绝对不能碰新实例的 runtime：apply() 已经重置了句柄，
     // 这里再 teardownRuntime() 会杀掉新实例刚拉起来的内核、删掉它的 config。
     // 只清理本流程自己创建的句柄/代理，然后如实把「已作废」报给调用方。
-    if (instanceEpoch !== stateEpoch) {
+    const staleInstance = instanceEpoch !== stateEpoch;
+    // 同一实例内 disconnect→connect 后，旧尝试也属于过期流程：同样只能清理
+    // 自己的局部资源，不能用 teardownRuntime() 动新尝试的 runtime/phase（PR15-03）。
+    const superseded = runtime.connectGeneration !== connectGeneration;
+    if (staleInstance || superseded) {
       await cleanupStaleConnect(localHandle, localAbort, localProxyDispose, configToken);
+      if (superseded && !staleInstance) throw error;
       if (/插件已重新加载/.test(message)) throw error;
       throw new Error(`插件已重新加载，本次连接已作废：${message}`);
     }
@@ -1802,6 +1990,8 @@ async function connectInternal(epoch, instanceEpoch) {
       runtime.coreVerified = false;
     }
     await teardownRuntime();
+    // teardown 的 await 期间可能已有新连接接管：旧尝试不能再覆盖新尝试的 phase。
+    if (runtime.connectGeneration !== connectGeneration || instanceEpoch !== stateEpoch) throw error;
     if (cancelled) {
       // 取消仍要从 HTTP 层返回 ok:false（调用方需要知道这次连接没成），但必须
       // 带独立错误码：前端据 code 决定不弹红条，而不是把「取消」当故障。
@@ -1840,11 +2030,9 @@ async function cleanupStaleConnect(handle, abort, proxyDispose, configToken = nu
     await withTimeout(handle.waitForExit(), 2_000);
   }
   if (typeof proxyDispose === 'function') {
-    try {
-      await proxyDispose();
-    } catch {
-      // 代理清理尽力而为；新实例会重新安装自己的。
-    }
+    // 旧 dispose 也必须进 proxyChain 且带归属：不能在新连接 install 之后
+    // 才恢复旧 env（PR15-02 场景 B）。
+    await disposeProxyLease(proxyDispose, configToken);
   }
   await removeConfigIfOwner(configToken);
 }
@@ -1867,7 +2055,7 @@ async function cleanupStaleConnect(handle, abort, proxyDispose, configToken = nu
  * @param {{ name?: string, type?: string }[]} nodes
  * @returns {Promise<string | null>}
  */
-async function diagnoseConfig(corePath, nodes) {
+async function diagnoseConfig(corePath, nodes, instanceEpoch = stateEpoch, signal = undefined) {
   if (!Array.isArray(nodes) || nodes.length === 0) return null;
   let result;
   try {
@@ -1875,7 +2063,7 @@ async function diagnoseConfig(corePath, nodes) {
     const runner = typeof service?.spawn === 'function'
       ? makeConfigRunner(service, { env: { HOME: DATA_DIR, TMPDIR: DATA_DIR } })
       : undefined;
-    result = await testConfig(corePath, { runner, signal: runtime.connectAbort?.signal });
+    result = await testConfig(corePath, { runner, signal });
   } catch (error) {
     // The check itself failing must never replace the real error path: fall
     // through to a normal start and let the core report whatever it reports.
@@ -1901,6 +2089,10 @@ async function diagnoseConfig(corePath, nodes) {
     return `内核拒绝了生成的配置：${lines.join('；')}`;
   }
 
+  // 自检可能耗时几十秒；期间发生重载/断开时，旧结论不能改写新实例的
+  // state/runtime.lastError，也不能以新实例身份 saveState（PR15-04/06）。
+  assertInstanceCurrent(instanceEpoch);
+  if (signal?.aborted === true) throw cancelledError();
   const badNames = new Set([...badIndexes].map((index) => nodes[index]?.name).filter((name) => typeof name === 'string'));
   // Dropping entries is only self-healing when a subscription can put them
   // back. A node list the user pasted in has no other source: removing it
@@ -1914,7 +2106,8 @@ async function diagnoseConfig(corePath, nodes) {
   const note = `已自动移除 ${badNames.size} 个无法使用的节点（${[...badNames].slice(0, 5).join('、')}${badNames.size > 5 ? ' 等' : ''}），请重新点击连接`;
   state.warnings = [note, ...state.warnings].slice(0, 8);
   runtime.lastError = `${lines.join('；')}。${note}`;
-  await saveState().catch(() => {});
+  await saveState({ epoch: instanceEpoch }).catch(() => {});
+  assertInstanceCurrent(instanceEpoch);
 
   if (state.nodes.length === 0) {
     throw new Error(`订阅中没有能用的节点：${lines.join('；')}`);
@@ -1946,13 +2139,15 @@ async function disconnectInternal() {
   // 用户亲手点断开：让所有排队中的连接作废，包括还没到点的启动自动连接。
   // 这是**唯一**递增点 —— 失败清理不算用户意图（见 teardownRuntime 注释）。
   runtime.userDisconnectEpoch += 1;
+  runtime.lastError = null;
+  runtime.exitIp = null;
   setPhase('stopping');
   await teardownRuntime();
   // teardown 的 await 期间可能重载：旧实例的断开收尾不能再改新实例的字段。
   if (instanceEpoch !== stateEpoch) return publicState();
-  runtime.lastError = null;
-  runtime.exitIp = null;
-  setPhase('idle');
+  // 同实例的新 connect 可能已在 teardown 收尾后接管（phase 已不是 stopping）：
+  // 只有仍停在本轮断开里时才允许把 phase 落回 idle（PR15-03）。
+  if (runtime.phase === 'stopping') setPhase('idle');
   // 同样不碰 autoConnect。断开是「这一次断开」，不等于「以后都别连」：
   // 勾着自动连接的人临时断一下，下次启动仍然应该按他的设置连上。
   return publicState();
@@ -1962,6 +2157,10 @@ async function teardownRuntime() {
   // 这个 teardown 所属的实例代号：await 期间可能重载，之后的 config 条件删除
   // 也必须按它判断归属；共享 runtime 字段一律在最前面同步摘除。
   const epoch = stateEpoch;
+  // 捕获启动清理时的 config 归属：只删这次捕获到的 token（或无主遗留），
+  // 不能按 epoch 误删同实例新连接刚写入的 config（PR15-03）。
+  const ownerAtStart = configOwner;
+  const proxyOwnerAtStart = proxyOwner;
   runtime.stopping = true;
   runtime.generation += 1;
   // 这里**不**递增 userDisconnectEpoch。
@@ -2009,55 +2208,55 @@ async function teardownRuntime() {
       // The process may already have exited.
     }
   }
-  if (proxyDispose !== null) {
-    try {
-      await proxyDispose();
-    } catch {
-      // Restoring the previous dispatcher is best effort during teardown.
+  const cleanup = (async () => {
+    if (proxyDispose !== null) {
+      await disposeProxyLease(proxyDispose, proxyOwnerAtStart);
     }
-  }
-
-  if (handle !== null) {
-    await withTimeout(handle.waitForExit(), 4_000);
-  }
-  await removeConfigForEpoch(epoch);
+    if (handle !== null) {
+      await withTimeout(handle.waitForExit(), 4_000);
+    }
+    await removeConfigForTeardown(epoch, ownerAtStart);
+  })();
+  await trackCleanup(cleanup);
 }
 
 async function failFromCoreExit(generation, detail) {
   if (generation !== runtime.generation || runtime.stopping) return;
   const epoch = stateEpoch;
+  const ownerAtStart = configOwner;
+  const proxyOwnerAtStart = proxyOwner;
   runtime.stopping = true;
   const token = ++runtime.generation;
   const proxyDispose = runtime.proxyDispose;
   runtime.proxyDispose = null;
-  if (proxyDispose !== null) {
-    try {
-      await proxyDispose();
-    } catch {
-      // The previous dispatcher is still usable even if cleanup reports an error.
+  const cleanup = (async () => {
+    if (proxyDispose !== null) {
+      await disposeProxyLease(proxyDispose, proxyOwnerAtStart);
     }
-  }
-  // 两次 await 之间可能已经被新连接/断开接管：旧内核的退出不能清掉新实例
-  // 的句柄与状态（这段是唯一不在 taskQueue 里写 runtime 的路径）。
-  if (token !== runtime.generation) return;
-  await removeConfigForEpoch(epoch);
-  if (token !== runtime.generation) return;
-  runtime.connected = false;
-  resetEgress();
-  runtime.exitIp = null;
-  runtime.port = null;
-  runtime.apiPort = null;
-  runtime.secret = null;
-  runtime.group = null;
-  runtime.coreVersion = null;
-  runtime.coreHandle = null;
-  runtime.coreAbort = null;
-  runtime.exitState = null;
-  runtime.lastError = `mihomo 已退出：${detail}`;
-  setPhase('error');
+    // await 之间可能已经被新连接/断开接管：旧内核的退出不能清掉新实例
+    // 的句柄与状态（这段是唯一不在 taskQueue 里写 runtime 的路径）。
+    if (token !== runtime.generation) return;
+    await removeConfigForTeardown(epoch, ownerAtStart);
+    if (token !== runtime.generation) return;
+    runtime.connected = false;
+    resetEgress();
+    runtime.exitIp = null;
+    runtime.port = null;
+    runtime.apiPort = null;
+    runtime.secret = null;
+    runtime.group = null;
+    runtime.coreVersion = null;
+    runtime.coreHandle = null;
+    runtime.coreAbort = null;
+    runtime.exitState = null;
+    runtime.lastError = `mihomo 已退出：${detail}`;
+    setPhase('error');
+  })();
+  await trackCleanup(cleanup);
 }
 
-async function selectNode(name) {
+async function selectNode(name, instanceEpoch = stateEpoch, signal = undefined) {
+  assertInstanceCurrent(instanceEpoch);
   const node = activeNodes().find((candidate) => candidate.name === name);
   if (node === undefined) {
     const hidden = state.nodes.find((candidate) => candidate.name === name);
@@ -2065,8 +2264,9 @@ async function selectNode(name) {
     throw new Error('节点不存在，请刷新订阅');
   }
   if (runtime.connected && runtime.group !== null) {
-    await selectOnCore(runtime.group, name);
+    await selectOnCore(runtime.group, name, signal);
   }
+  assertInstanceCurrent(instanceEpoch);
   state.selected = name;
   // 「换节点」这件事在内核 PUT 成功时就已经发生：出口结论的作废必须与它同时
   // 完成，不能等 saveState()。写盘失败时若把作废/重探测跳过，界面会继续把上一个
@@ -2075,16 +2275,18 @@ async function selectNode(name) {
     runtime.exitIp = null;
     startEgressProbe(runtime.generation);
   }
-  await saveState();
+  await saveState({ epoch: instanceEpoch });
+  assertInstanceCurrent(instanceEpoch);
   return publicState();
 }
 
-async function selectOnCore(group, name) {
+async function selectOnCore(group, name, signal = undefined) {
   if (runtime.apiPort === null || runtime.secret === null) throw new Error('内核尚未就绪');
+  const timeoutSignal = AbortSignal.timeout(5_000);
   await coreFetch(runtime.apiPort, runtime.secret, `/proxies/${encodeURIComponent(group)}`, {
     method: 'PUT',
     body: JSON.stringify({ name }),
-    signal: AbortSignal.timeout(5_000),
+    signal: signal === undefined ? timeoutSignal : AbortSignal.any([timeoutSignal, signal]),
   });
 }
 
@@ -2318,39 +2520,63 @@ const DEFAULT_NO_PROXY = [
   'www.workbuddy.ai',
 ];
 
-async function installProxy(port, instanceEpoch = stateEpoch) {
-  const module = await loadHttpProxy();
-  // 加载模块的 await 期间可能已重载：此时连环境变量都不要碰。
-  if (instanceEpoch !== stateEpoch) throw new Error('插件已重新加载，本次连接已作废');
-  const existingNoProxy = process.env.NO_PROXY || process.env.no_proxy || '';
-  const values = new Map([
-    ['http_proxy', `http://127.0.0.1:${port}`],
-    ['https_proxy', `http://127.0.0.1:${port}`],
-  ]);
-  // Always set no_proxy: leaving the core in the path for the hosts above is
-  // what breaks them. An environment value is unioned in, not substituted.
-  const bypass = existingNoProxy === ''
-    ? DEFAULT_NO_PROXY
-    : [...DEFAULT_NO_PROXY, ...existingNoProxy.split(',').map((item) => item.trim()).filter(Boolean)];
-  values.set('no_proxy', bypass.join(','));
-  const env = {
-    get(name) {
-      const value = values.get(name);
-      return value === undefined ? undefined : { value };
-    },
-  };
-  const dispose = await module.installProxyFromEnvironment(env, (message) => {
-    const logger = hostContext?.logger;
-    if (logger && typeof logger.warn === 'function') logger.warn(`tunnel: ${message}`);
+async function installProxy(port, token) {
+  // 整个 install 都排进 proxyChain：前一个连接/旧实例的 dispose 必须完成后
+  // 才能安装新代理，否则旧 dispose 会把新 env 恢复回 unset（PR15-02）。
+  return enqueueProxyTask(async () => {
+    const instanceEpoch = token?.epoch;
+    assertInstanceCurrent(instanceEpoch);
+    if (token?.stopEpoch !== undefined && token.stopEpoch !== runtime.userDisconnectEpoch) {
+      throw cancelledError();
+    }
+    const module = await loadHttpProxy();
+    // 加载模块的 await 期间可能已重载/断开：此时连环境变量都不要碰。
+    assertInstanceCurrent(instanceEpoch);
+    if (token?.stopEpoch !== undefined && token.stopEpoch !== runtime.userDisconnectEpoch) {
+      throw cancelledError();
+    }
+    const existingNoProxy = process.env.NO_PROXY || process.env.no_proxy || '';
+    const values = new Map([
+      ['http_proxy', `http://127.0.0.1:${port}`],
+      ['https_proxy', `http://127.0.0.1:${port}`],
+    ]);
+    // Always set no_proxy: leaving the core in the path for the hosts above is
+    // what breaks them. An environment value is unioned in, not substituted.
+    const bypass = existingNoProxy === ''
+      ? DEFAULT_NO_PROXY
+      : [...DEFAULT_NO_PROXY, ...existingNoProxy.split(',').map((item) => item.trim()).filter(Boolean)];
+    values.set('no_proxy', bypass.join(','));
+    const env = {
+      get(name) {
+        const value = values.get(name);
+        return value === undefined ? undefined : { value };
+      },
+    };
+    const dispose = await module.installProxyFromEnvironment(env, (message) => {
+      const logger = hostContext?.logger;
+      if (logger && typeof logger.warn === 'function') logger.warn(`tunnel: ${message}`);
+    });
+    // install 的 await 期间可能已重载/断开：在同一个串行任务里立即撤销，
+    // 不能让旧 dispose 留给后续与下一连接的 install 竞争（PR15-02 场景 B）。
+    if (instanceEpoch !== stateEpoch) {
+      try {
+        await dispose();
+      } catch {
+        // 清理尽力而为。
+      }
+      throw new Error('插件已重新加载，本次连接已作废');
+    }
+    if (token?.stopEpoch !== undefined && token.stopEpoch !== runtime.userDisconnectEpoch) {
+      try {
+        await dispose();
+      } catch {
+        // 清理尽力而为。
+      }
+      throw cancelledError();
+    }
+    proxyOwner = token;
+    return dispose;
   });
-  // installProxyFromEnvironment 的 await 期间可能已经重载（ISSUE-05）：旧流程
-  // 绝不能把 dispose 写回已被新实例重置的 runtime.proxyDispose。返回给调用方
-  // 作为局部资源，由 stale 收尾在清理自己时负责 dispose。
-  if (instanceEpoch !== stateEpoch) return dispose;
-  runtime.proxyDispose = dispose;
-  // 返回 dispose 让调用方也能在「热重载后旧流程收尾」时清掉自己装上的代理，
-  // 而不是只能经过 runtime.proxyDispose（那时已经被新实例重置了）。
-  return dispose;
 }
 
 async function loadHttpProxy() {
@@ -2453,7 +2679,7 @@ function readBody(req, maxBytes) {
  * as the cap is crossed — leaving the rest of an oversized body on the wire would
  * keep the connection alive for no reason.
  */
-async function readCapped(stream, maxBytes, label, timeoutMs = BODY_READ_TIMEOUT_MS) {
+async function readCapped(stream, maxBytes, label, timeoutMs = BODY_READ_TIMEOUT_MS, signal = undefined) {
   const length = Number(stream.headers['content-length'] ?? '');
   if (Number.isFinite(length) && length > maxBytes) throw new Error(`${label}超过 ${Math.round(maxBytes / 1024 / 1024)} MB`);
   const chunks = [];
@@ -2462,13 +2688,22 @@ async function readCapped(stream, maxBytes, label, timeoutMs = BODY_READ_TIMEOUT
   // forever. The API queue is serial, so one stalled read wedges every later
   // operation until the host restarts — the deadline has to be enforced here,
   // around the read itself, not around the dial.
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    stream.destroy();
-  }, timeoutMs);
-  timer.unref?.();
-  try {
+    let timedOut = false;
+    let aborted = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stream.destroy();
+    }, timeoutMs);
+    timer.unref?.();
+    const onAbort = () => {
+      aborted = true;
+      stream.destroy();
+    };
+    if (signal !== undefined && signal !== null) {
+      if (signal.aborted === true) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
     for await (const value of stream) {
       size += value.byteLength;
       if (size > maxBytes) {
@@ -2477,12 +2712,14 @@ async function readCapped(stream, maxBytes, label, timeoutMs = BODY_READ_TIMEOUT
       }
       chunks.push(value);
     }
-  } catch (error) {
-    if (timedOut) throw new Error(`${label}读取超时（${Math.round(timeoutMs / 1000)} 秒未收到完整内容）`);
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
+    } catch (error) {
+      if (timedOut) throw new Error(`${label}读取超时（${Math.round(timeoutMs / 1000)} 秒未收到完整内容）`);
+      if (aborted || signal?.aborted === true) throw cancelledError();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
   if (timedOut) throw new Error(`${label}读取超时（${Math.round(timeoutMs / 1000)} 秒未收到完整内容）`);
   const contentType = String(stream.headers['content-type'] ?? '');
   const charset = /charset\s*=\s*"?([^";\s]+)/i.exec(contentType)?.[1] ?? 'utf-8';

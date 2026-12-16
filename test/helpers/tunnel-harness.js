@@ -45,6 +45,14 @@ export async function boot({
   // 配置自检（假的 mihomo -t）延迟多久：用来可控地占住 taskQueue，
   // 不再把行为测试押在真实网络对 8.8.8.8:9 的反应上。
   slowCheckMs = 0,
+  // 配置自检返回失败（配合 slowCheckMs 复现旧自检结论跨重载污染新实例）。
+  checkFailure = false,
+  // 假内核 API 的 PUT /proxies/<group>（selectOnCore）延迟多久。
+  selectDelayMs = 0,
+  // 延迟 allocatePorts 的 listen(0) 回调（PR15-06 窗口）。
+  allocatePortsDelayMs = 0,
+  // 让 ensureCore 走下载分支并把 fetch 挂起；到时或 abort 才拒绝（PR15-06）。
+  coreDownloadHangMs = 0,
   // 直接写入 state.json 的原始文本（用于构造 BOM / 损坏状态）。
   rawState = null,
   // 假代理 dispose 的耗时：用于复现「内核退出清理 vs 新连接」竞态（P3-1）。
@@ -89,6 +97,10 @@ export async function boot({
       coreApiDelayMs,
       egressDelayMs,
       slowCheckMs,
+      checkFailure,
+      selectDelayMs,
+      allocatePortsDelayMs,
+      coreDownloadHangMs,
       proxyDisposeDelayMs,
       proxyInstallDelayMs,
       removeConfigDelayMs,

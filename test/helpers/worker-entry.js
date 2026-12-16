@@ -7,6 +7,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { Readable } from 'node:stream';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, promises as fsPromises } from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -16,6 +17,30 @@ let egressMode = typeof workerData.egress === 'string' ? workerData.egress : 'ok
 const egressCounter = { value: 0 };
 
 process.env.DSH_TUNNEL_DATA_DIR = workerData.dir;
+
+// 测试注入点：延迟 allocatePorts 的 listen(0) 回调，把连接停在
+// allocatePorts 的 await 上，复现重载落在这个窗口的跨实例状态污染（PR15-06）。
+if (Number(workerData.allocatePortsDelayMs) > 0) {
+  const realListen = net.Server.prototype.listen;
+  const delayMs = Number(workerData.allocatePortsDelayMs);
+  net.Server.prototype.listen = function patchedListen(...args) {
+    if (args[0] !== 0) return realListen.apply(this, args);
+    globalThis.__tunnelAllocateStarts = (globalThis.__tunnelAllocateStarts || 0) + 1;
+    const wrapped = args.map((arg) => {
+      if (typeof arg !== 'function') return arg;
+      return function delayedListenCallback(...cbArgs) {
+        setTimeout(() => arg.apply(this, cbArgs), delayMs);
+      };
+    });
+    return realListen.apply(this, wrapped);
+  };
+}
+
+// 测试注入点：让 ensureCore 走到下载分支（模拟 Linux 回退下载），fetch 桩会
+// 挂起直到 signal abort 或 coreDownloadHangMs 超时（PR15-04/06）。
+if (Number(workerData.coreDownloadHangMs) > 0) {
+  Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+}
 
 // 测试注入点：只延迟 config.yaml 的删除，用于把 failFromCoreExit 的
 // removeConfig() 窗口拉长（P3-1 第二守卫的可复现性）。必须先于插件 import
@@ -84,23 +109,33 @@ if (fakeCore) {
   // proxy install 的延迟是测试注入点：把 installProxy 停在 await 上，才能
   // 稳定复现「重载落在 installProxy 期间，旧 dispose 被写进新 runtime」的窗口。
   const proxyInstallDelayMs = Number(workerData.proxyInstallDelayMs) || 0;
-  const proxyDisposeBody = '  return async function dispose() {\n'
-    + '    globalThis.__tunnelProxyDisposes = (globalThis.__tunnelProxyDisposes || 0) + 1;'
-    + (proxyDisposeDelayMs > 0 ? `\n    await new Promise((resolve) => setTimeout(resolve, ${proxyDisposeDelayMs}));` : '')
-    + '\n  };\n';
+  // 替身按真实宿主语义保存/恢复 env：install 保存安装前 env 并写入目标，
+  // dispose 延迟后恢复它保存的 prev。这样才能复现「旧 dispose 晚于新 install
+  // 执行，把新连接刚写的 http_proxy 恢复成 unset」的 PR15-02 竞态。
+  const proxyStub = [
+    'export async function installProxyFromEnvironment(env, log) {',
+    '  globalThis.__tunnelProxyInstalls = (globalThis.__tunnelProxyInstalls || 0) + 1;',
+    ...(proxyInstallDelayMs > 0 ? [`  await new Promise((resolve) => setTimeout(resolve, ${proxyInstallDelayMs}));`] : []),
+    '  const prev = { http: process.env.http_proxy, https: process.env.https_proxy, no: process.env.no_proxy };',
+    '  const got = (name) => { const v = env.get(name); return v === undefined ? undefined : v.value; };',
+    '  const set = (key, value) => { if (value === undefined) delete process.env[key]; else process.env[key] = value; };',
+    '  set("http_proxy", got("http_proxy"));',
+    '  set("https_proxy", got("https_proxy"));',
+    '  set("no_proxy", got("no_proxy"));',
+    '  globalThis.__tunnelProxyTarget = got("http_proxy") || null;',
+    '  return async function dispose() {',
+    '    globalThis.__tunnelProxyDisposes = (globalThis.__tunnelProxyDisposes || 0) + 1;',
+    ...(proxyDisposeDelayMs > 0 ? [`    await new Promise((resolve) => setTimeout(resolve, ${proxyDisposeDelayMs}));`] : []),
+    '    set("http_proxy", prev.http);',
+    '    set("https_proxy", prev.https);',
+    '    set("no_proxy", prev.no);',
+    '  };',
+    '}',
+  ].join('\n');
   writeFileSync(
     path.join(stubDir, 'index.js'),
     '// 由 test/helpers/worker-entry.js 运行时生成的替身：出口网络由 fetch 桩接管。\n'
-      + (proxyInstallDelayMs > 0
-        ? 'export async function installProxyFromEnvironment() {\n'
-          + '  globalThis.__tunnelProxyInstalls = (globalThis.__tunnelProxyInstalls || 0) + 1;\n'
-          + `  await new Promise((resolve) => setTimeout(resolve, ${proxyInstallDelayMs}));\n`
-          + proxyDisposeBody
-          + '}\n'
-        : 'export function installProxyFromEnvironment() {\n'
-          + '  globalThis.__tunnelProxyInstalls = (globalThis.__tunnelProxyInstalls || 0) + 1;\n'
-          + proxyDisposeBody
-          + '}\n'),
+      + proxyStub + '\n',
   );
   mkdirSync(path.join(proxyRoot, 'host'), { recursive: true });
   process.argv[1] = path.join(proxyRoot, 'host', 'entry.js');
@@ -130,6 +165,21 @@ function withAbort(promise, signal) {
 }
 globalThis.fetch = (input, init) => {
   const url = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : String(input));
+  const coreDownloadHangMs = Number(workerData.coreDownloadHangMs) || 0;
+  if (coreDownloadHangMs > 0 && url.includes('/mihomo/releases/download/')) {
+    globalThis.__tunnelCoreDownloadStarts = (globalThis.__tunnelCoreDownloadStarts || 0) + 1;
+    const signal = init?.signal;
+    const never = new Promise(() => {});
+    const timeout = new Promise((_resolve, reject) => {
+      setTimeout(() => reject(new Error('core download stub timeout')), coreDownloadHangMs);
+    });
+    return withAbort(Promise.race([never, timeout]), signal).catch((error) => {
+      if (signal?.aborted === true) {
+        globalThis.__tunnelCoreDownloadAborts = (globalThis.__tunnelCoreDownloadAborts || 0) + 1;
+      }
+      throw error;
+    });
+  }
   if (EGRESS_HOSTS.some((host) => url.includes(host))) {
     egressCounter.value += 1;
     const signal = init?.signal;
@@ -192,10 +242,13 @@ function startFakeCoreApi(configPath) {
       return;
     }
     if (url.pathname.startsWith('/proxies/')) {
-      if (req.method === 'PUT') {
-        send(204, undefined);
-        return;
-      }
+       if (req.method === 'PUT') {
+           coreStats.selects += 1;
+           const delayMs = Number(workerData.selectDelayMs) || 0;
+           if (delayMs > 0) setTimeout(() => send(204, undefined), delayMs);
+           else send(204, undefined);
+           return;
+         }
       // waitForGroup 只要求 all 是数组；selectOnCore 只是 PUT 一个名字。
       send(200, { name: 'PROXY', type: 'Selector', now: 'node-1', all: ['node-1'] });
       return;
@@ -214,16 +267,39 @@ function startFakeCoreApi(configPath) {
   return server;
 }
 
-/** 配置自检（mihomo -t）：给一份「通过」的结论；slowCheckMs 用来占住队列。 */
-function fakeCheckHandle() {
+/**
+ * 配置自检（mihomo -t）：slowCheckMs 用来占住队列；checkFailure 模拟自检失败；
+ * signal 被 abort 时像真实子进程被终止一样提前落定（并记录 checkAborts）。
+ */
+function fakeCheckHandle(options = {}) {
   const slowMs = Number(workerData.slowCheckMs) || 0;
-  const done = slowMs > 0
-    ? new Promise((resolve) => setTimeout(() => resolve({ exitCode: 0 }), slowMs))
-    : Promise.resolve({ exitCode: 0 });
+  const failure = workerData.checkFailure === true;
+  const result = failure ? { exitCode: 1, signal: null } : { exitCode: 0, signal: null };
+  const done = new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      resolve(value);
+    };
+    if (slowMs > 0) timer = setTimeout(() => finish(result), slowMs);
+    else finish(result);
+    const signal = options.signal;
+    if (signal !== undefined && signal !== null) {
+      const onAbort = () => {
+        coreStats.checkAborts += 1;
+        finish({ exitCode: 1, signal: 'SIGTERM' });
+      };
+      if (signal.aborted === true) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
   return {
     collected: {
-      stdout: { readFrom: () => ({ text: 'configuration file test is successful' }) },
-      stderr: { readFrom: () => ({ text: '' }) },
+      stdout: { readFrom: () => ({ text: failure ? '' : 'configuration file test is successful' }) },
+      stderr: { readFrom: () => ({ text: failure ? 'proxy 0: unsupported proxy type: x\n' : '' }) },
     },
     done,
     terminate() {},
@@ -232,7 +308,7 @@ function fakeCheckHandle() {
 }
 
 // 假内核的统计与崩溃入口：内核退出路径（failFromCoreExit）必须能被测试触发。
-const coreStats = { spawns: 0, terminations: 0, waits: 0, aborts: 0 };
+const coreStats = { spawns: 0, terminations: 0, waits: 0, aborts: 0, checkAborts: 0, selects: 0 };
 let activeFakeCore = null;
 const fakeCores = [];
 
@@ -294,7 +370,7 @@ const ctx = {
     spawn(options = {}) {
       if (!fakeCore) throw new Error('测试桩不应启动内核');
       const argv = Array.isArray(options.argv) ? options.argv : [];
-      return argv.includes('-t') ? fakeCheckHandle() : fakeCoreHandle(options);
+      return argv.includes('-t') ? fakeCheckHandle(options) : fakeCoreHandle(options);
     },
   },
 };
@@ -307,6 +383,10 @@ function activate() {
     // 自定义内核路径只要「文件存在」即可（ensureCore 对自定义路径跳过 pin）。
     const corePath = path.join(workerData.dir, 'fake-core.bin');
     writeFileSync(corePath, '');
+    if (Number(workerData.coreDownloadHangMs) > 0) {
+      mod.apply(ctx, {});
+      return;
+    }
     mod.apply(ctx, { corePath });
     return;
   }
@@ -425,6 +505,12 @@ parentPort.on('message', async (msg) => {
         phase: runtime?.phase ?? null,
         proxyInstalls: globalThis.__tunnelProxyInstalls || 0,
         proxyDisposes: globalThis.__tunnelProxyDisposes || 0,
+        httpProxy: process.env.http_proxy ?? null,
+        httpsProxy: process.env.https_proxy ?? null,
+        proxyTarget: globalThis.__tunnelProxyTarget ?? null,
+        allocateStarts: globalThis.__tunnelAllocateStarts || 0,
+        coreDownloadStarts: globalThis.__tunnelCoreDownloadStarts || 0,
+        coreDownloadAborts: globalThis.__tunnelCoreDownloadAborts || 0,
       },
     });
     return;
