@@ -383,17 +383,37 @@ const ctx = {
   },
   webServer: { register({ handler }) { apiHandler = handler; return () => {}; } },
   tools: { register(tool) { toolDefinition = tool; return () => {}; } },
-  connection: String(workerData.connectionApi).startsWith('dsh3')
-    ? {
+  connection: (() => {
+    const mode = String(workerData.connectionApi);
+    const owner = { peer: { principal: { kind: 'owner' } } };
+    if (mode.startsWith('dsh3')) {
+      return {
         admit: () => {
-          const mode = String(workerData.connectionApi);
-          if (mode === 'dsh3-async') return Promise.resolve({ peer: { principal: { kind: 'owner' } } });
+          if (mode === 'dsh3-async') return Promise.resolve(owner);
+          if (mode === 'dsh3-async-undefined') return Promise.resolve({ ...owner, rejection: undefined });
           if (mode === 'dsh3-object') return { rejection: { code: 403 } };
           if (mode === 'dsh3-badvalue') return { rejection: 'nope' };
-          return { peer: { principal: { kind: 'owner' } } };
+          // ISSUE-06 矩阵：可选字段形态（字段在但值为 undefined）、null、数字状态码。
+          if (mode === 'dsh3-undefined') return { ...owner, rejection: undefined };
+          if (mode === 'dsh3-undefined-viewer') return { peer: { principal: { kind: 'viewer' } }, rejection: undefined };
+          if (mode === 'dsh3-null') return { ...owner, rejection: null };
+          if (mode === 'dsh3-401') return { rejection: 401 };
+          if (mode === 'dsh3-403') return { rejection: 403 };
+          if (mode === 'dsh3-503') return { rejection: 503 };
+          return owner;
         },
-      }
-    : { requestRejection: () => undefined },
+      };
+    }
+    return {
+      requestRejection: () => {
+        if (mode === 'legacy-401') return 401;
+        if (mode === 'legacy-object') return Promise.resolve({ code: 403 });
+        if (mode === 'legacy-null') return null;
+        if (mode === 'legacy-string') return 'nope';
+        return undefined;
+      },
+    };
+  })(),
   subprocess: {
     spawn(options = {}) {
       if (!fakeCore) throw new Error('测试桩不应启动内核');

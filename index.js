@@ -1191,7 +1191,12 @@ async function connectionRejection(ctx, req) {
       // admit 在 DSH 0.3 类型上是同步的，但 Promise 形态也兼容；await 同步值无副作用。
       const admission = await connection.admit(req);
       if (admission === null || typeof admission !== 'object') return 403;
-      if ('rejection' in admission) return normalize(admission.rejection);
+      // DSH 0.3 的契约是 { peer } | { rejection: 401|403|503 } 联合；但宿主若用
+      // 「可选字段恒存在」的形态返回 { peer, rejection: undefined }，undefined
+      // 表示未拒绝，不能归一成 403（ISSUE-06）。只有实际给出的拒绝值（含非法
+      // 值/null，归一为合法数字）才提前返回；undefined/缺失继续走 owner 兜底。
+      const rejection = admission.rejection;
+      if (rejection !== undefined) return normalize(rejection);
       if (admission.peer?.principal?.kind !== 'owner') return 403;
       return undefined;
     }
@@ -1611,6 +1616,7 @@ async function applySubscription(result, options, instanceEpoch = stateEpoch) {
   // 订阅，而且之后任意一次成功写盘会把「失败」的导入悄悄落盘（A3）；也不能
   // 清掉原 lastError（N3 / ISSUE-07）。
   // 浅拷贝足够：下面赋值的数组字段都是整体替换，不会改到旧引用。
+  const instanceEpoch = stateEpoch;
   const previous = { ...state };
   state.subscriptionUrl = options.url;
   state.nodes = result.nodes;

@@ -152,3 +152,94 @@ test('读盘失败的真实原因不能被连接错误覆盖（Q5）', async () 
     assert.match(after.lastError ?? '', /读取本地状态失败/, 'lastError 不能被连接错误覆盖');
   } finally { t.kill(); }
 });
+
+const BROKEN_STATE = '{ this is not json';
+
+test('读盘失败态下 import 写盘失败：lastError 必须保留且内存回滚（ISSUE-07）', async () => {
+  const t = await boot({ nodes: [demoNode] });
+  try {
+    await writeFile(t.stateFile, BROKEN_STATE);
+    await t.reapply();
+    const failedLoad = await waitForState(t, (x) => x.phase === 'error');
+    assert.match(failedLoad.lastError ?? '', /读取本地状态失败/);
+
+    await makeStateUnwritable(t);
+    const failed = await t.call({ action: 'import', content: IMPORT_YAML });
+    assert.equal(failed.ok, false, '写盘失败必须报失败');
+    const after = await t.state();
+    assert.equal(after.phase, 'error');
+    assert.match(after.lastError ?? '', /读取本地状态失败/, '写盘失败后不能丢掉读盘失败的真实原因（ISSUE-07）');
+    assert.equal(after.nodes.length, 0, '回滚不能把旧实例的内存快照带回新实例');
+
+    await restoreStateWritable(t);
+    const rescued = await t.call({ action: 'import', content: IMPORT_YAML });
+    assert.equal(rescued.ok, true, JSON.stringify(rescued));
+    const saved = await t.state();
+    assert.equal(saved.phase, 'idle', '自救成功后应离开 error 态');
+    assert.equal(saved.lastError, null);
+    assert.equal(saved.nodes.length, 1);
+    assert.equal(saved.nodes[0].name, 'imported');
+    assert.equal((await t.disk()).nodes[0].name, 'imported');
+    assert.equal((await t.call({ action: 'setAutoConnect', autoConnect: true })).ok, true, '自救后 stateLoaded 必须放行后续写盘');
+  } finally { t.kill(); }
+});
+
+test('读盘失败态下 clear 写盘失败：lastError 必须保留且内存回滚（ISSUE-07）', async () => {
+  const t = await boot({ nodes: [demoNode] });
+  try {
+    await writeFile(t.stateFile, BROKEN_STATE);
+    await t.reapply();
+    const failedLoad = await waitForState(t, (x) => x.phase === 'error');
+    assert.match(failedLoad.lastError ?? '', /读取本地状态失败/);
+
+    await makeStateUnwritable(t);
+    const failed = await t.call({ action: 'clear' });
+    assert.equal(failed.ok, false);
+    const after = await t.state();
+    assert.equal(after.phase, 'error');
+    assert.match(after.lastError ?? '', /读取本地状态失败/, 'clear 写盘失败后不能丢掉读盘失败的真实原因（ISSUE-07）');
+
+    await restoreStateWritable(t);
+    const rescued = await t.call({ action: 'clear' });
+    assert.equal(rescued.ok, true, JSON.stringify(rescued));
+    const saved = await t.state();
+    assert.equal(saved.phase, 'idle');
+    assert.equal(saved.lastError, null);
+    assert.equal(saved.nodes.length, 0);
+    assert.equal((await t.disk()).nodes.length, 0);
+  } finally { t.kill(); }
+});
+
+test('import 写盘期间重载：旧实例的回滚不能覆盖新实例 state（A3 × ISSUE-02）', async () => {
+  const t = await boot({ nodes: [demoNode], stateWriteDelayMs: 500 });
+  try {
+    await writeFile(t.stateFile, BROKEN_STATE);
+    const pending = t.call({ action: 'import', content: IMPORT_YAML });
+    await t.wait(100);
+    await t.reapply();
+    await t.wait(700);
+    const res = await pending;
+    assert.equal(res.ok, false, '旧实例的 replace 写盘必须作废');
+    const state = await t.state();
+    assert.equal(state.phase, 'error', '新实例读盘失败');
+    assert.equal(state.nodes.length, 0, '旧实例的 catch 回滚不能把旧内存状态写回新实例');
+    assert.equal(state.subscription.nodeCount, 0);
+  } finally { t.kill(); }
+});
+
+test('clear 写盘期间重载：旧实例的回滚不能覆盖新实例 state（A3 × ISSUE-02）', async () => {
+  const t = await boot({ nodes: [demoNode], stateWriteDelayMs: 500 });
+  try {
+    await writeFile(t.stateFile, BROKEN_STATE);
+    const pending = t.call({ action: 'clear' });
+    await t.wait(100);
+    await t.reapply();
+    await t.wait(700);
+    const res = await pending;
+    assert.equal(res.ok, false, '旧实例的 replace 写盘必须作废');
+    const state = await t.state();
+    assert.equal(state.phase, 'error', '新实例读盘失败');
+    assert.equal(state.nodes.length, 0, '旧实例的 catch 回滚不能把旧内存状态写回新实例');
+    assert.equal(state.subscription.nodeCount, 0);
+  } finally { t.kill(); }
+});
