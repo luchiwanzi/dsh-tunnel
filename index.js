@@ -1616,7 +1616,6 @@ async function applySubscription(result, options, instanceEpoch = stateEpoch) {
   // 订阅，而且之后任意一次成功写盘会把「失败」的导入悄悄落盘（A3）；也不能
   // 清掉原 lastError（N3 / ISSUE-07）。
   // 浅拷贝足够：下面赋值的数组字段都是整体替换，不会改到旧引用。
-  const instanceEpoch = stateEpoch;
   const previous = { ...state };
   state.subscriptionUrl = options.url;
   state.nodes = result.nodes;
