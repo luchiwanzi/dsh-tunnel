@@ -485,3 +485,32 @@ test('手动测试进行中被断开：成功结论不能写进新状态（Q2）
     assert.notEqual(after.egress.status, 'ok', '断开后不能把出口结论写回 ok');
   } finally { t.kill(); }
 });
+
+test('热重载后手动出口测试的代号不能归零：旧成功结论不能覆盖新连接（M08）', async () => {
+  // 后台探测同时有 generation 守卫；手动 testEgress 只看 egressEpoch。若 apply()
+  // 把 egressEpoch 归零：旧实例启动后 connect+手动探测的 epoch=2；重载归零后
+  // 新实例 connect+一次手动探测又会推到 epoch=2，旧的成功结论就在新连接
+  // 已经出口失败时被当成当前结论翻回 ok。
+  const t = await boot({ fakeCore: true, egress: 'slow-ok', egressDelayMs: 600 });
+  try {
+    await t.call({ action: 'connect' });
+    const oldManual = t.call({ action: 'test' });
+    await t.wait(100); // 旧手动探测仍在飞
+    await t.setEgressMode('fail');
+    await t.reapply();
+    const second = await t.call({ action: 'connect' });
+    assert.equal(second.ok, true, JSON.stringify(second));
+
+    const failed1 = await t.call({ action: 'test' });
+    assert.equal(failed1.ok, false, '前提：新连接的出口测试失败');
+    await waitForState(t, (x) => x.egress?.status === 'failed');
+
+    await oldManual; // 旧慢探测在此后返回
+    await t.wait(100);
+    const after = await t.state();
+    assert.equal(after.egress.status, 'failed', '旧实例迟到的成功结论不能覆盖新连接的失败（M08）');
+    assert.equal(after.exitIp, null, '新连接不能拿到旧实例的出口 IP');
+  } finally {
+    t.kill();
+  }
+});

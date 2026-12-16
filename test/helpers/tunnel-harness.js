@@ -49,6 +49,8 @@ export async function boot({
   rawState = null,
   // 假代理 dispose 的耗时：用于复现「内核退出清理 vs 新连接」竞态（P3-1）。
   proxyDisposeDelayMs = 0,
+  // 假代理 install 的耗时：用于复现「重载落在 installProxy 的 await 期间」（ISSUE-05）。
+  proxyInstallDelayMs = 0,
   // 只延迟 config.yaml 的删除，用于复现 failFromCoreExit 第二个 token 守卫（P3-1）。
   removeConfigDelayMs = 0,
   // 延迟 state.json 临时文件的写入，用于复现 replace 写盘 × 热重载窗口（P2）。
@@ -88,6 +90,7 @@ export async function boot({
       egressDelayMs,
       slowCheckMs,
       proxyDisposeDelayMs,
+      proxyInstallDelayMs,
       removeConfigDelayMs,
       stateWriteDelayMs,
       stateWriteDelays,
@@ -106,8 +109,12 @@ export async function boot({
     const waiter = pending.get(msg.id);
     if (!waiter) return;
     pending.delete(msg.id);
-    if (msg.error) waiter.reject(new Error(msg.error));
-    else waiter.resolve(msg.result);
+    if (msg.error) {
+      const info = typeof msg.error === 'string' ? { message: msg.error } : msg.error;
+      const error = new Error(info.message);
+      if (typeof info.code === 'string') error.code = info.code;
+      waiter.reject(error);
+    } else waiter.resolve(msg.result);
   });
   worker.on('error', (error) => {
     for (const waiter of pending.values()) waiter.reject(error);
@@ -146,10 +153,12 @@ export async function boot({
   const egressCalls = async () => (await send({ type: 'egressCalls' })).count;
   /** 切换出口网络行为：ok / fail / hang / slow-ok / http-502 / fallback。 */
   const setEgressMode = (mode) => send({ type: 'egressMode', mode });
-  /** 让假内核真实退出（走 handle.done → failFromCoreExit）。 */
-  const crashCore = () => send({ type: 'crashCore' });
+  /** 让假内核真实退出（走 handle.done → failFromCoreExit）。可指定第 N 个内核（0 起）。 */
+  const crashCore = (index = null) => send({ type: 'crashCore', index });
   /** 假内核的 spawn / terminate 次数：守护热重载不丢内核。 */
   const coreStats = () => send({ type: 'coreStats' });
+  /** 只读运行时探针：断言没有旧流程把 proxyDispose/coreHandle 写回新实例。 */
+  const runtimeProbe = () => send({ type: 'runtimeProbe' });
   const disk = async () => JSON.parse(await readFile(stateFile, 'utf8'));
   const wait = (ms) => send({ type: 'sleep', ms }, ms + 10000);
   // 每轮测试都会 mkdtemp（带两份 1.1MB 占位数据），不清理会留下几十 MB/轮。
@@ -160,5 +169,5 @@ export async function boot({
       .finally(() => { rm(dir, { recursive: true, force: true }).catch(() => {}); });
   };
 
-  return { call, callBatch, tool, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode, crashCore, coreStats };
+  return { call, callBatch, tool, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode, crashCore, coreStats, runtimeProbe };
 }

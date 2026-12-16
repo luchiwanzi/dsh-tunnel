@@ -941,3 +941,272 @@ test('排队中的旧 connect 在重载后必须作废，不能偷偷连上新�
     assert.equal(stats.spawns, 0, '旧连接不能在新实例上偷偷拉起内核');
   } finally { t.kill(); }
 });
+
+async function waitUntil(t, check, tries = 200, ms = 20) {
+  for (let i = 0; i < tries; i += 1) {
+    if (await check()) return true;
+    await t.wait(ms);
+  }
+  return false;
+}
+
+test('工具通道 connect 在连接中重载后必须作废，不能把新实例连上（ISSUE-01）', async () => {
+  const t = await boot({ autoConnect: false, fakeCore: true, slowCheckMs: 600, egress: 'ok' });
+  try {
+    const pending = t.tool({ action: 'connect' });
+    await t.wait(150);
+    await t.reapply();
+    let failure = null;
+    try {
+      await pending;
+    } catch (error) {
+      failure = error;
+    }
+    assert.ok(failure, '旧实例的工具连接必须失败（修复前会回 ok:true）');
+    assert.equal(failure.message, '插件已重新加载，本次连接已作废', '不能重复拼接作废前缀（M23）');
+    await t.wait(150);
+    const state = await t.state();
+    assert.equal(state.connected, false, '旧工具任务不能把新实例标成已连接');
+    assert.notEqual(state.phase, 'connected');
+    const stats = await t.coreStats();
+    assert.equal(stats.spawns, 0, '旧工具连接越过重载后不能在新实例上拉起内核');
+  } finally { t.kill(); }
+});
+
+test('工具通道 connect 在排队期间重载后必须作废（ISSUE-01）', async () => {
+  const t = await boot({ autoConnect: false, fakeCore: true, slowCheckMs: 600, egress: 'ok' });
+  try {
+    const first = t.call({ action: 'connect' });
+    await t.wait(100);
+    const queued = t.tool({ action: 'connect' });
+    await t.wait(80);
+    await t.reapply();
+    const firstResult = await first;
+    assert.equal(firstResult.ok, false, '旧 HTTP 连接也必须作废');
+    let failure = null;
+    try {
+      await queued;
+    } catch (error) {
+      failure = error;
+    }
+    assert.ok(failure, '排队中的旧工具连接必须作废');
+    assert.match(failure.message, /插件已重新加载/);
+    const state = await t.state();
+    assert.equal(state.connected, false);
+    const stats = await t.coreStats();
+    assert.equal(stats.spawns, 0, '旧工具队列任务不能在重载后偷偷连上新实例');
+  } finally { t.kill(); }
+});
+
+test('工具通道 connect 在内核已 spawn 后重载必须清理自己拉起的句柄（ISSUE-01）', async () => {
+  const t = await boot({ autoConnect: false, fakeCore: true, coreApiDelayMs: 500, egress: 'ok' });
+  try {
+    const pending = t.tool({ action: 'connect' });
+    const spawned = await waitUntil(t, async () => (await t.coreStats()).spawns === 1);
+    assert.equal(spawned, true, '前提：工具连接已经拉起假内核');
+    await t.reapply();
+    await t.crashCore(0);
+    let failure = null;
+    try {
+      await pending;
+    } catch (error) {
+      failure = error;
+    }
+    assert.ok(failure, 'spawn 后重载的旧工具连接必须作废');
+    assert.match(failure.message, /插件已重新加载/);
+    await t.wait(80);
+    const stats = await t.coreStats();
+    assert.equal(stats.spawns, 1, '旧工具流程不能再拉第二个内核');
+    assert.ok(stats.waits >= 1, 'stale 收尾必须等待并清理自己拉起的旧句柄');
+    const state = await t.state();
+    assert.equal(state.connected, false);
+    assert.notEqual(state.phase, 'connected');
+  } finally { t.kill(); }
+});
+
+test('工具通道 connect 的失败文案必须保留真实原因（ISSUE-01）', async () => {
+  const t = await boot({ nodes: [], autoConnect: false, fakeCore: true });
+  try {
+    let failure = null;
+    try {
+      await t.tool({ action: 'connect' });
+    } catch (error) {
+      failure = error;
+    }
+    assert.ok(failure, '没有订阅时工具连接必须失败');
+    assert.equal(failure.message, '请先在设置中填写订阅链接', '不能被改写成「插件已重新加载」（ISSUE-01）');
+    assert.doesNotMatch(failure.message, /重新加载|作废/);
+    const state = await t.state();
+    assert.equal(state.phase, 'error', '失败后不能卡在 preparing');
+    assert.equal(state.lastError, '请先在设置中填写订阅链接', '真实原因必须落到 lastError');
+    assert.equal(state.connected, false);
+  } finally { t.kill(); }
+});
+
+test('工具通道 connect 取消必须保留 tunnel-cancelled 错误码（ISSUE-01）', async () => {
+  const t = await boot({ autoConnect: false, fakeCore: true, slowCheckMs: 600 });
+  try {
+    const pending = t.tool({ action: 'connect' });
+    await t.wait(150);
+    const disc = await t.call({ action: 'disconnect' });
+    assert.equal(disc.ok, true);
+    let failure = null;
+    try {
+      await pending;
+    } catch (error) {
+      failure = error;
+    }
+    assert.ok(failure, '取消后工具连接必须结束');
+    assert.equal(failure.code, 'tunnel-cancelled', '前端依赖这个错误码避免弹红条（ISSUE-01）');
+    assert.equal(failure.message, '连接已取消');
+    const state = await t.state();
+    assert.equal(state.connected, false);
+    assert.equal(state.phase, 'idle');
+  } finally { t.kill(); }
+});
+
+test('延迟 rename 期间重载：旧 state 写盘必须回滚，磁盘与内存一致（ISSUE-02）', async () => {
+  const t = await boot({ autoConnect: false, stateRenameDelayMs: 600 });
+  try {
+    const pending = t.call({ action: 'setAutoConnect', autoConnect: true });
+    await t.wait(150);
+    await t.reapply();
+    const res = await pending;
+    assert.equal(res.ok, false, '旧实例的写盘必须报作废');
+    assert.match(res.error?.message ?? '', /重新加载|作废/);
+    const memory = await t.state();
+    const disk = await t.disk();
+    assert.equal(memory.subscription.autoConnect, false, '新实例内存应保持磁盘原值');
+    assert.equal(disk.autoConnect, false, '在途 rename 的旧值必须被回滚，不能留在磁盘');
+
+    // 新实例在提交屏障释放后仍能正常写盘（stateLoaded 没被旧流程翻坏）。
+    const fresh = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(fresh.ok, true, JSON.stringify(fresh));
+    assert.equal((await t.disk()).autoConnect, true);
+    assert.equal((await t.state()).subscription.autoConnect, true);
+  } finally { t.kill(); }
+});
+
+test('写 config 后、spawn 前重载：含凭据的 config.yaml 必须被清理（ISSUE-03）', async () => {
+  const t = await boot({ autoConnect: false, fakeCore: true, slowCheckMs: 600 });
+  try {
+    const pending = t.call({ action: 'connect' });
+    const seen = await waitUntil(t, () => existsSync(`${t.dir}/config.yaml`));
+    assert.equal(seen, true, '前提：config.yaml 已在自检窗口写入');
+    const statsBefore = await t.coreStats();
+    assert.equal(statsBefore.spawns, 0, '前提：此时尚未 spawn 内核');
+    await t.reapply();
+    const result = await pending;
+    assert.equal(result.ok, false);
+    assert.match(result.error?.message ?? '', /重新加载|作废/);
+    await t.wait(80);
+    assert.equal(existsSync(`${t.dir}/config.yaml`), false, '旧实例留下的含凭据配置必须被清掉（ISSUE-03）');
+    const state = await t.state();
+    assert.equal(state.phase, 'idle');
+    assert.equal(state.connected, false);
+    const stats = await t.coreStats();
+    assert.equal(stats.spawns, 0);
+  } finally { t.kill(); }
+});
+
+test('延迟 removeConfig 期间重载并立即连接：新实例的 config.yaml 不能被旧清理删除（ISSUE-04）', async () => {
+  const t = await boot({ autoConnect: false, fakeCore: true, removeConfigDelayMs: 500, egress: 'ok' });
+  try {
+    const first = await t.call({ action: 'connect' });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(existsSync(`${t.dir}/config.yaml`), true, '前提：连接后存在 config.yaml');
+    await t.reapply();
+    const fresh = await t.call({ action: 'connect' });
+    assert.equal(fresh.ok, true, JSON.stringify(fresh));
+    await t.wait(700);
+    assert.equal(existsSync(`${t.dir}/config.yaml`), true, '旧实例后台延迟的删除不能删掉新实例的 config（ISSUE-04）');
+    const state = await t.state();
+    assert.equal(state.connected, true);
+    assert.equal(state.phase, 'connected');
+  } finally { t.kill(); }
+});
+
+test('重载落在 teardownRuntime 期间：新实例 phase 不能被污染成 preparing（ISSUE-05）', async () => {
+  const t = await boot({ autoConnect: false, fakeCore: true, leftoverProxyDisposeDelayMs: 500, egress: 'ok' });
+  try {
+    const pending = t.call({ action: 'connect' });
+    await t.wait(120);
+    await t.reapply();
+    const result = await pending;
+    assert.equal(result.ok, false);
+    assert.match(result.error?.message ?? '', /重新加载|作废/);
+    await t.wait(80);
+    const state = await t.state();
+    assert.equal(state.phase, 'idle', '旧流程不能在 teardown 返回后把新实例 phase 写成 preparing');
+    assert.equal(state.connected, false);
+    assert.equal(state.lastError, null);
+    const probe = await t.runtimeProbe();
+    assert.equal(probe.hasProxyDispose, false);
+    assert.equal(probe.hasCoreHandle, false);
+    const stats = await t.coreStats();
+    assert.equal(stats.spawns, 0, '被重载作废的连接不能拉起内核');
+  } finally { t.kill(); }
+});
+
+test('重载落在 installProxy 期间：旧 dispose 不能写回新 runtime，且必须被清理（ISSUE-05）', async () => {
+  const t = await boot({ autoConnect: false, fakeCore: true, proxyInstallDelayMs: 500, egress: 'ok' });
+  try {
+    const pending = t.call({ action: 'connect' });
+    const installStarted = await waitUntil(t, async () => (await t.runtimeProbe()).proxyInstalls >= 1);
+    assert.equal(installStarted, true, '前提：连接已进入 installProxy 的 await');
+    await t.reapply();
+    const result = await pending;
+    assert.equal(result.ok, false);
+    assert.match(result.error?.message ?? '', /重新加载|作废/);
+    await t.wait(80);
+    const state = await t.state();
+    assert.equal(state.connected, false);
+    assert.equal(state.phase, 'idle');
+    const probe = await t.runtimeProbe();
+    assert.equal(probe.hasProxyDispose, false, '旧 dispose 不能写回新实例 runtime（ISSUE-05）');
+    assert.equal(probe.hasCoreHandle, false);
+    assert.ok(probe.proxyDisposes >= 1, '旧流程必须 dispose 自己安装的代理（M06/M07）');
+    const stats = await t.coreStats();
+    assert.equal(stats.spawns, 1, '重载后不能有旧流程再拉起第二个内核');
+  } finally { t.kill(); }
+});
+
+test('重载必须主动清理旧代理 dispose 并中止旧内核 signal（M13/M14）', async () => {
+  const t = await boot({ autoConnect: false, fakeCore: true, egress: 'ok' });
+  try {
+    const first = await t.call({ action: 'connect' });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    const beforeProbe = await t.runtimeProbe();
+    const beforeStats = await t.coreStats();
+    assert.equal(beforeProbe.hasProxyDispose, true, '前提：连接后 runtime 持有 proxyDispose');
+    assert.equal(beforeStats.spawns, 1);
+    await t.reapply();
+    await t.wait(100);
+    const afterProbe = await t.runtimeProbe();
+    const afterStats = await t.coreStats();
+    assert.ok(afterProbe.proxyDisposes > beforeProbe.proxyDisposes, 'apply 重入必须调用旧 proxyDispose（M13）');
+    assert.ok(afterStats.aborts >= 1, 'apply 重入必须 abort 旧内核 signal（M14）');
+    assert.equal(afterProbe.hasProxyDispose, false);
+  } finally { t.kill(); }
+});
+
+test('旧内核在重载后退出：不能误伤新实例的连接（M09 generation 必须单调）', async () => {
+  const t = await boot({ autoConnect: false, fakeCore: true, egress: 'ok' });
+  try {
+    const first = await t.call({ action: 'connect' });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    await waitUntil(t, async () => (await t.state()).egress.status === 'ok');
+    await t.reapply();
+    const second = await t.call({ action: 'connect' });
+    assert.equal(second.ok, true, JSON.stringify(second));
+    const stats = await t.coreStats();
+    assert.equal(stats.spawns, 2, '前提：重载后新实例又拉起了一个内核');
+    await t.crashCore(0); // 旧内核此时才退出
+    await t.wait(250);
+    const state = await t.state();
+    assert.equal(state.connected, true, '旧内核的退出回调不能把新连接打回未连接（M09）');
+    assert.equal(state.phase, 'connected');
+    assert.equal(state.lastError, null);
+    assert.equal(existsSync(`${t.dir}/config.yaml`), true, '旧内核退出清理不能删掉新实例的 config');
+  } finally { t.kill(); }
+});

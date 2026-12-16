@@ -191,6 +191,28 @@ let saveChain = Promise.resolve();
  */
 let stateEpoch = 0;
 /**
+ * state.json 的**提交锁**：实际 rename（以及失配后的回滚）必须跨实例串行。
+ *
+ * 与 saveChain 不同，这条链**不能**在 apply() 里重置：旧实例可能已经走到
+ * rename 的 await 上（Windows 占用重试、慢盘、杀软扫描都会拉长这段），此时
+ * 新实例若同时 loadState / 写盘，就会读到旧值或互相覆盖。只把「写临时文件」
+ * 留在可并行的 saveChain 里（Q4 要求新实例不被旧慢写盘阻塞），提交这一段按
+ * 到达顺序跨实例排队：旧提交若在 await 期间发现已重载，会在同一个锁内把
+ * 自己刚覆盖的文件回滚到之前的字节，然后才释放锁（见 writeStateFile）。
+ */
+let stateCommitChain = Promise.resolve();
+/**
+ * config.yaml 的当前归属令牌（{ epoch }）与跨实例串行链。
+ *
+ * config.yaml 是固定路径、含节点凭据与 api secret 的共享文件。apply() 重入时
+ * 旧实例可能刚写过它却还没有句柄（ISSUE-03），也可能有一段后台 removeConfig()
+ * 还在跑（ISSUE-04）；只按路径删会删掉新实例刚写好的配置。这里让每次写入/
+ * 清理都带归属令牌，并在同一条链上执行：清理只在令牌仍是当前归属时才删，
+ * 写入与删除不会交错。链同样不能随 apply() 重置。
+ */
+let configOwner = null;
+let configChain = Promise.resolve();
+/**
  * loadState 是否**成功**读过磁盘。
  *
  * 写盘守卫只看 `await ready` 不够：`ready` 把 loadState 的失败也吃掉了（catch
@@ -230,6 +252,8 @@ export const inject = ['webServer', 'connection', 'subprocess', 'tools'];
 
 export function apply(ctx, config = {}) {
   hostContext = ctx;
+  // 本实例代号的旧值：后面按这个代号收掉旧实例的 config.yaml 归属。
+  const staleInstanceEpoch = stateEpoch;
   // 内核路径：插件配置优先，其次 DSH_TUNNEL_CORE_PATH 环境变量。
   // README 与校验失败提示里都把环境变量写成兜底出路，这里必须真的读取它，
   // 否则用户照做无效 —— 之前它只出现在文案里，从未被 process.env 读过。
@@ -267,11 +291,11 @@ export function apply(ctx, config = {}) {
   if (typeof staleProxyDispose === 'function') {
     void Promise.resolve().then(() => staleProxyDispose()).catch(() => {});
   }
-  // 旧内核即使已 terminate，config.yaml 里仍有节点凭据和 api secret；apply 是
-  // 同步的不能 await，只能后台删除（A5 的残余：内核不泄漏了，凭据文件也要清）。
-  if (staleCore !== null || typeof staleProxyDispose === 'function') {
-    void removeConfig().catch(() => {});
-  }
+  // 旧内核即使已 terminate，config.yaml 里仍有节点凭据和 api secret。清理
+  // 不再看「有没有 core/proxy 句柄」：连接在 writeConfig 之后、spawn 之前
+  // 被重载时两个句柄都是 null，文件却已经写下了（ISSUE-03）；也不能无条件
+  // 按固定路径删，否则会删掉新实例马上写入的配置（ISSUE-04）。统一按
+  // configOwner 的实例代号在 configChain 里做条件删除，见下方 stateEpoch 递增后。
   // Reset the process-local runtime flags that a previous unload marked as disposed.
   runtime.disposed = false;
   runtime.phase = 'idle';
@@ -329,6 +353,10 @@ export function apply(ctx, config = {}) {
   // 旧实例排在 saveChain 上的写盘任务从这里开始作废：重载后的 state 还是空的，
   // 让它们照常执行就是用空状态覆盖磁盘（见 stateEpoch）。
   stateEpoch += 1;
+  // 旧实例的 config.yaml 归属清理：无论旧实例是否还持有内核/代理句柄，只要
+  // 文件归它所有就必须清掉；条件在 configChain 任务执行时按 configOwner 复核，
+  // 所以即使新实例已经/将会写入配置，也只会删旧 epoch 的文件。
+  void removeConfigForEpoch(staleInstanceEpoch).catch(() => {});
   // 本实例的代号：ready / 定时器 / 连接 / 探测都带上它，旧实例的迟到任务
   // 不能对着新实例的 runtime 继续跑（见 connectInternal 的 assertCurrent）。
   const instanceEpoch = stateEpoch;
@@ -347,13 +375,15 @@ export function apply(ctx, config = {}) {
     if (logger && typeof logger[level] === 'function') logger[level](`tunnel: ${message}`);
   };
 
-  ready = loadState()
+  ready = loadState(instanceEpoch)
     .then(() => {
       // 必须在 loadState 之后：state.autoConnect 是从磁盘读回来的。
       if (instanceEpoch !== stateEpoch) return;
       scheduleAutoConnect(instanceEpoch);
     })
     .catch((error) => {
+      // 旧实例的 loadState 失败晚于重载落定时，不能把新实例的 phase 打成 error。
+      if (instanceEpoch !== stateEpoch) return;
       runtime.lastError = `读取本地状态失败：${errorMessage(error)}`;
       runtime.phase = 'error';
       log('warn', runtime.lastError);
@@ -426,7 +456,11 @@ export function apply(ctx, config = {}) {
             // 代号必须在**入队这一刻**读走：写成 () => connectInternal(runtime.userDisconnectEpoch)
             // 会在执行时才取值，那时已经是被 teardown 递增过的新代号，判断永远成立。
             const epoch = runtime.userDisconnectEpoch;
-            await enqueue(() => connectInternal(epoch));
+            // 与 HTTP dispatch / 自动连接同口径：实例代号也必须在入队时快照并
+            // 随闭包带入；漏传会让 throwIfCancelled 与 catch 的 stale 判定把
+            // undefined 当成另一个实例（ISSUE-01：旧连接越过重载、错误文案被改写）。
+            const instanceEpoch = stateEpoch;
+            await enqueue(() => connectInternal(epoch, instanceEpoch));
             return { ok: true, message: statusMessage() };
           }
           if (action === 'disconnect') {
@@ -498,21 +532,30 @@ export async function migrateLegacyData() {
   }
 }
 
-async function loadState() {
+async function loadState(expectedEpoch = stateEpoch) {
+  // 上一个实例可能正停在 rename 的 await 上（Windows 占用重试/慢盘）。它的
+  // 提交与失配回滚都在 stateCommitChain 里完成，必须等它们落定再读磁盘，
+  // 否则可能读到旧值，随后旧提交回滚成另一份内容，内存与磁盘再次相反。
+  await waitForStateCommits();
+  if (expectedEpoch !== stateEpoch) return;
   await migrateLegacyData();
+  if (expectedEpoch !== stateEpoch) return;
   await mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
   await chmod(DATA_DIR, 0o700).catch(() => {});
+  if (expectedEpoch !== stateEpoch) return;
   let raw;
   try {
     raw = await readFile(STATE_PATH, 'utf8');
   } catch (error) {
     // 没有 state.json 是新装用户：磁盘上没有可丢的数据，允许后续写盘。
     if (error?.code === 'ENOENT') {
-      stateLoaded = true;
+      if (expectedEpoch === stateEpoch) stateLoaded = true;
       return;
     }
     throw error;
   }
+  // 读盘完成前已经重载：旧实例的 loadState 不得再把内容灌进新实例的 state。
+  if (expectedEpoch !== stateEpoch) return;
   let parsed;
   try {
     // Windows 上手工编辑/某些编辑器保存的 UTF-8 会带 BOM，JSON.parse 不认它。
@@ -529,7 +572,7 @@ async function loadState() {
   }
   if (parsed === null || typeof parsed !== 'object') {
     // 合法 JSON 但不是对象：没有任何可用字段，等同于全新安装。
-    stateLoaded = true;
+    if (expectedEpoch === stateEpoch) stateLoaded = true;
     return;
   }
 
@@ -644,27 +687,138 @@ function saveState(options = {}) {
   return run;
 }
 
+/** 等此前所有实例的 state.json 提交（含失配回滚）完成。 */
+function waitForStateCommits() {
+  return stateCommitChain.then(() => undefined, () => undefined);
+}
+
+/**
+ * 把一次 state.json 提交（含签名核对与失配回滚）排进跨实例的提交锁。
+ * 注意只锁提交段：慢的临时文件写入仍在新实例自己的 saveChain 上，Q4 不受影响。
+ */
+function withStateCommitLock(task) {
+  const run = stateCommitChain.then(task, task);
+  stateCommitChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+function staleStateWriteError() {
+  return new Error('插件已重新加载，本次状态写入已作废');
+}
+
+/**
+ * 旧实例的 rename 在 await 期间落盘、返回时才发现已经重载：commit 无法撤销，
+ * 只能把提交前的字节恢复回去（或恢复「原来没有这个文件」）。调用方必须持有
+ * stateCommitChain 提交锁，且新实例的 loadState 会等锁释放，因此不会被读到
+ * 中间状态。
+ */
+async function restoreStateFile(previous) {
+  if (previous === null) {
+    await rm(STATE_PATH, { force: true });
+    return;
+  }
+  const temporary = `${STATE_PATH}.${randomBytes(4).toString('hex')}.restore`;
+  try {
+    await writeFile(temporary, previous, { mode: 0o600 });
+    await chmod(temporary, 0o600).catch(() => {});
+    await renameWithRetry(temporary, STATE_PATH);
+    await chmod(STATE_PATH, 0o600).catch(() => {});
+  } finally {
+    await rm(temporary, { force: true }).catch(() => {});
+  }
+}
+
 /**
  * 原子写 state.json：临时文件 + rename（瞬时占用会退避重试，见 lib/atomic-write.js），
  * 失败时清掉临时文件。
+ *
+ * 落盘窗口的三层保护（ISSUE-02）：
+ * 1. rename 每次尝试前由 beforeAttempt 复核实例代号（覆盖重试退避期间的重载）；
+ * 2. 提交段跨实例串行（withStateCommitLock），新写入/读取不会与旧提交交错；
+ * 3. 若重载落在 rename 的 await 内（已经无法阻止这次 syscall），回来后在同一
+ *    把锁内把文件恢复为提交前内容，再报「已作废」。
  */
 async function writeStateFile(body, expectedEpoch) {
+  if (typeof expectedEpoch !== 'number') throw new Error('state.json 写盘缺少实例代号');
   await mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
   await chmod(DATA_DIR, 0o700).catch(() => {});
   const temporary = `${STATE_PATH}.${randomBytes(4).toString('hex')}.tmp`;
   try {
     await writeFile(temporary, body, { mode: 0o600 });
     await chmod(temporary, 0o600).catch(() => {});
-    // rename 是落盘点：写盘期间发生热重载时，旧实例必须在 rename 前停手，
-    // 否则磁盘留下旧实例的值、新实例内存是另一套（Q3）。
-    if (expectedEpoch !== undefined && expectedEpoch !== stateEpoch) {
-      throw new Error('插件已重新加载，本次状态写入已作废');
-    }
-    await renameWithRetry(temporary, STATE_PATH);
-    await chmod(STATE_PATH, 0o600).catch(() => {});
+    await withStateCommitLock(async () => {
+      // 写临时文件期间可能已经重载：锁内再查一次，旧任务不得进入提交。
+      if (expectedEpoch !== stateEpoch) throw staleStateWriteError();
+      // 记下提交前内容，供 rename 在途期间发生重载时回滚（恢复到字节级原样）。
+      let previous = null;
+      try {
+        previous = await readFile(STATE_PATH);
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
+      await renameWithRetry(temporary, STATE_PATH, {
+        beforeAttempt: () => {
+          if (expectedEpoch !== stateEpoch) throw staleStateWriteError();
+        },
+      });
+      // rename 是落盘点，且 await 期间事件循环可以跑 apply()。此时这次提交
+      // 已经发生，必须回滚到提交前内容再报作废，不能让磁盘停着旧实例的值。
+      if (expectedEpoch !== stateEpoch) {
+        await restoreStateFile(previous);
+        throw staleStateWriteError();
+      }
+      await chmod(STATE_PATH, 0o600).catch(() => {});
+    });
   } finally {
     await rm(temporary, { force: true }).catch(() => {});
   }
+}
+
+/**
+ * config.yaml 的写/删必须在同一条跨实例链上按到达顺序执行：旧实例后台延迟的
+ * 删除不能与新实例的写入交错（ISSUE-04），旧实例的写入也不能在新实例清理之后
+ * 才落盘（ISSUE-03）。链不复位。
+ */
+function enqueueConfigTask(task) {
+  const run = configChain.then(task, task);
+  configChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+/**
+ * 写 config.yaml 并把归属交给这次连接尝试的 token。若排队期间已经重载，
+ * 直接报「已作废」且不碰文件（旧流程随后走 stale 收尾）。
+ */
+async function writeConfigOwned(token, text) {
+  await enqueueConfigTask(async () => {
+    if (token === null || typeof token !== 'object' || token.epoch !== stateEpoch) {
+      throw new Error('插件已重新加载，本次连接已作废');
+    }
+    // 先登记归属再写：写文件的 await 期间若发生重载，apply() 凭这份归属排队
+    // 删除；写完后删除任务排在写入之后执行，不会留下半截/旧实例的凭据文件。
+    configOwner = token;
+    await writeConfig(text);
+  });
+}
+
+/** 仅当 config.yaml 仍归指定实例代号所有时才删除。 */
+async function removeConfigForEpoch(epoch) {
+  return enqueueConfigTask(async () => {
+    if (configOwner === null || configOwner.epoch !== epoch) return false;
+    configOwner = null;
+    await removeConfig();
+    return true;
+  });
+}
+
+/** 仅当 config.yaml 仍归指定连接尝试（精确 token）所有时才删除。 */
+async function removeConfigIfOwner(token) {
+  return enqueueConfigTask(async () => {
+    if (token === null || configOwner !== token) return false;
+    configOwner = null;
+    await removeConfig();
+    return true;
+  });
 }
 
 function isStoredNode(node) {
@@ -1041,7 +1195,9 @@ function throwIfCancelled(instanceEpoch) {
   // 热重载后旧实例的连接必须作废：新实例已经重置了 runtime/state，旧流程再
   // 继续跑会往新实例上写（重载落在连接收尾几毫秒就会造出 connected=true 但
   // 端口全 null）。instanceEpoch 由调用方在入队时快照并传入。
-  if (typeof instanceEpoch === 'number' && instanceEpoch !== stateEpoch) {
+  // 缺失/非法代号也按「不属于当前实例」处理：不能静默跳过守卫，否则漏传参数
+  // 就等于把整套实例代际保护关掉（ISSUE-01 的根因）。
+  if (instanceEpoch !== stateEpoch) {
     throw new Error('插件已重新加载，本次连接已作废');
   }
   // 只看 cancelRequested：connectAbort 会被 teardown 置 null，靠它判断
@@ -1251,7 +1407,8 @@ async function clearSubscription() {
     autoConnect: state.autoConnect === true,
   };
   runtime.lastError = null;
-  await removeConfig();
+  // 只删本实例拥有的 config；不能干掉另一个实例刚写入的凭据文件。
+  await removeConfigForEpoch(stateEpoch);
   // 用户明确要「清空」，落盘的就是清空后的完整状态：放行。
   // 读不出来磁盘时它同样可用 —— 否则用户被损坏的 state.json 锁死，连删订阅都做不到。
   await saveState({ replace: true });
@@ -1401,12 +1558,16 @@ async function connectInternal(epoch, instanceEpoch) {
   if (runtime.disposed) throw new Error('插件已卸载');
   // 入队时快照的实例代号：若任务排队期间发生了热重载（apply 重入），这里
   // 必须立刻放弃，不能等到函数体内再读 stateEpoch 而把旧任务认成新实例（P2）。
-  if (typeof instanceEpoch === 'number' && instanceEpoch !== stateEpoch) {
+  if (instanceEpoch !== stateEpoch) {
     throw new Error('插件已重新加载，本次连接已作废');
   }
   if (typeof epoch === 'number' && epoch !== runtime.userDisconnectEpoch) throw cancelledError();
   if (runtime.connected) return publicState();
   if (runtime.proxyDispose !== null || runtime.coreHandle !== null) await teardownRuntime();
+  // teardownRuntime 可能等过代理清理/内核退出（最长数秒），期间发生热重载时
+  // 旧流程必须在此停手，不能继续改新实例的 runtime.phase/connectAbort（ISSUE-05）。
+  // 这里只查实例代号：teardown 自身会把 cancelRequested 置 true，那不是用户取消。
+  if (instanceEpoch !== stateEpoch) throw new Error('插件已重新加载，本次连接已作废');
   // teardown 期间用户可能点了断开：入队时的代号已经过期，不能继续连（C7）。
   if (typeof epoch === 'number' && epoch !== runtime.userDisconnectEpoch) throw cancelledError();
 
@@ -1414,6 +1575,7 @@ async function connectInternal(epoch, instanceEpoch) {
   // 的重载）。热重载（apply 重入）后 stateEpoch 变化：旧实例的连接不能继续往
   // 新实例的 runtime/state 上写，所有 await 之后都要复查一次。
   // 自己拉起的资源先记在局部：stale 收尾时只能清自己，不能碰新实例。
+  const configToken = { epoch: instanceEpoch };
   let localHandle = null;
   let localAbort = null;
   let localProxyDispose = null;
@@ -1523,7 +1685,7 @@ async function connectInternal(epoch, instanceEpoch) {
     }
     // 追加了丢弃提示才需要再落一次盘。
     if (state.warnings.join('\n') !== warningsAfterCleanup) await saveState();
-    await writeConfig(text);
+    await writeConfigOwned(configToken, text);
     const pinNote = describePinned(pinned);
     if (pinNote !== '') {
       const logger = hostContext?.logger;
@@ -1602,7 +1764,7 @@ async function connectInternal(epoch, instanceEpoch) {
     if (selectedToUse !== '') {
       await selectOnCore(group, selectedToUse);
     }
-    localProxyDispose = await installProxy(mixedPort);
+    localProxyDispose = await installProxy(mixedPort, instanceEpoch);
     throwIfCancelled(instanceEpoch);
     // 重载可能正好落在最后几毫秒：此刻 runtime 已被新实例重置，再写
     // connected/port 就会造出「已连接但端口全 null」的僵尸状态。
@@ -1625,7 +1787,7 @@ async function connectInternal(epoch, instanceEpoch) {
     // 这里再 teardownRuntime() 会杀掉新实例刚拉起来的内核、删掉它的 config。
     // 只清理本流程自己创建的句柄/代理，然后如实把「已作废」报给调用方。
     if (instanceEpoch !== stateEpoch) {
-      await cleanupStaleConnect(localHandle, localAbort, localProxyDispose);
+      await cleanupStaleConnect(localHandle, localAbort, localProxyDispose, configToken);
       if (/插件已重新加载/.test(message)) throw error;
       throw new Error(`插件已重新加载，本次连接已作废：${message}`);
     }
@@ -1656,10 +1818,12 @@ async function connectInternal(epoch, instanceEpoch) {
 /**
  * 热重载之后，旧连接流程的收尾：只释放它自己创建的资源。
  *
- * 不能走 teardownRuntime —— 那会动新实例的 runtime。这里也不删 config.yaml：
- * 文件路径是共享的，新实例可能已经写了自己的配置。
+ * 不能走 teardownRuntime —— 那会动新实例的 runtime。config.yaml 也不能无条件
+ * 删：文件路径是共享的，新实例可能已经写了自己的配置。只按本流程的归属令牌
+ * 做条件删除（ISSUE-03）：写完配置后、spawn 前被重载时，旧实例留下的凭据
+ * 文件由这里清掉；新实例已接手的配置不会被误删（ISSUE-04）。
  */
-async function cleanupStaleConnect(handle, abort, proxyDispose) {
+async function cleanupStaleConnect(handle, abort, proxyDispose, configToken = null) {
   if (abort !== null) {
     try {
       abort.abort();
@@ -1682,6 +1846,7 @@ async function cleanupStaleConnect(handle, abort, proxyDispose) {
       // 代理清理尽力而为；新实例会重新安装自己的。
     }
   }
+  await removeConfigIfOwner(configToken);
 }
 
 /**
@@ -1777,11 +1942,14 @@ async function resolveProxyServers(nodes, storedHosts) {
 }
 
 async function disconnectInternal() {
+  const instanceEpoch = stateEpoch;
   // 用户亲手点断开：让所有排队中的连接作废，包括还没到点的启动自动连接。
   // 这是**唯一**递增点 —— 失败清理不算用户意图（见 teardownRuntime 注释）。
   runtime.userDisconnectEpoch += 1;
   setPhase('stopping');
   await teardownRuntime();
+  // teardown 的 await 期间可能重载：旧实例的断开收尾不能再改新实例的字段。
+  if (instanceEpoch !== stateEpoch) return publicState();
   runtime.lastError = null;
   runtime.exitIp = null;
   setPhase('idle');
@@ -1791,6 +1959,9 @@ async function disconnectInternal() {
 }
 
 async function teardownRuntime() {
+  // 这个 teardown 所属的实例代号：await 期间可能重载，之后的 config 条件删除
+  // 也必须按它判断归属；共享 runtime 字段一律在最前面同步摘除。
+  const epoch = stateEpoch;
   runtime.stopping = true;
   runtime.generation += 1;
   // 这里**不**递增 userDisconnectEpoch。
@@ -1808,17 +1979,9 @@ async function teardownRuntime() {
     runtime.connectAbort = null;
   }
   const proxyDispose = runtime.proxyDispose;
-  runtime.proxyDispose = null;
-  if (proxyDispose !== null) {
-    try {
-      await proxyDispose();
-    } catch {
-      // Restoring the previous dispatcher is best effort during teardown.
-    }
-  }
-
   const handle = runtime.coreHandle;
   const abort = runtime.coreAbort;
+  runtime.proxyDispose = null;
   runtime.coreHandle = null;
   runtime.coreAbort = null;
   runtime.exitState = null;
@@ -1829,21 +1992,40 @@ async function teardownRuntime() {
   runtime.secret = null;
   runtime.group = null;
   runtime.coreVersion = null;
-
-  if (abort !== null) abort.abort();
+  // 所有共享字段在第一个 await 之前摘除/复位：之后即使 apply() 重入、新实例
+  // 启动，这个旧 teardown 也只会清理自己捕获的局部资源，不会再写回 runtime
+  // （ISSUE-05：旧流程跨 await 把新实例的 phase/handle 污染）。
+  if (abort !== null) {
+    try {
+      abort.abort();
+    } catch {
+      // 已经中止。
+    }
+  }
   if (handle !== null) {
     try {
       handle.terminate();
     } catch {
       // The process may already have exited.
     }
+  }
+  if (proxyDispose !== null) {
+    try {
+      await proxyDispose();
+    } catch {
+      // Restoring the previous dispatcher is best effort during teardown.
+    }
+  }
+
+  if (handle !== null) {
     await withTimeout(handle.waitForExit(), 4_000);
   }
-  await removeConfig();
+  await removeConfigForEpoch(epoch);
 }
 
 async function failFromCoreExit(generation, detail) {
   if (generation !== runtime.generation || runtime.stopping) return;
+  const epoch = stateEpoch;
   runtime.stopping = true;
   const token = ++runtime.generation;
   const proxyDispose = runtime.proxyDispose;
@@ -1858,7 +2040,7 @@ async function failFromCoreExit(generation, detail) {
   // 两次 await 之间可能已经被新连接/断开接管：旧内核的退出不能清掉新实例
   // 的句柄与状态（这段是唯一不在 taskQueue 里写 runtime 的路径）。
   if (token !== runtime.generation) return;
-  await removeConfig();
+  await removeConfigForEpoch(epoch);
   if (token !== runtime.generation) return;
   runtime.connected = false;
   resetEgress();
@@ -2136,8 +2318,10 @@ const DEFAULT_NO_PROXY = [
   'www.workbuddy.ai',
 ];
 
-async function installProxy(port) {
+async function installProxy(port, instanceEpoch = stateEpoch) {
   const module = await loadHttpProxy();
+  // 加载模块的 await 期间可能已重载：此时连环境变量都不要碰。
+  if (instanceEpoch !== stateEpoch) throw new Error('插件已重新加载，本次连接已作废');
   const existingNoProxy = process.env.NO_PROXY || process.env.no_proxy || '';
   const values = new Map([
     ['http_proxy', `http://127.0.0.1:${port}`],
@@ -2155,13 +2339,18 @@ async function installProxy(port) {
       return value === undefined ? undefined : { value };
     },
   };
-  runtime.proxyDispose = await module.installProxyFromEnvironment(env, (message) => {
+  const dispose = await module.installProxyFromEnvironment(env, (message) => {
     const logger = hostContext?.logger;
     if (logger && typeof logger.warn === 'function') logger.warn(`tunnel: ${message}`);
   });
+  // installProxyFromEnvironment 的 await 期间可能已经重载（ISSUE-05）：旧流程
+  // 绝不能把 dispose 写回已被新实例重置的 runtime.proxyDispose。返回给调用方
+  // 作为局部资源，由 stale 收尾在清理自己时负责 dispose。
+  if (instanceEpoch !== stateEpoch) return dispose;
+  runtime.proxyDispose = dispose;
   // 返回 dispose 让调用方也能在「热重载后旧流程收尾」时清掉自己装上的代理，
   // 而不是只能经过 runtime.proxyDispose（那时已经被新实例重置了）。
-  return runtime.proxyDispose;
+  return dispose;
 }
 
 async function loadHttpProxy() {

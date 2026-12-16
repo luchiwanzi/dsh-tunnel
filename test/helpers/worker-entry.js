@@ -81,14 +81,26 @@ if (fakeCore) {
   // proxy dispose 的延迟是测试注入点：failFromCoreExit 在 await dispose 处让出
   // 事件循环，只有把这段拉长，才能稳定复现「内核退出清理 vs 新连接」的竞态。
   const proxyDisposeDelayMs = Number(workerData.proxyDisposeDelayMs) || 0;
+  // proxy install 的延迟是测试注入点：把 installProxy 停在 await 上，才能
+  // 稳定复现「重载落在 installProxy 期间，旧 dispose 被写进新 runtime」的窗口。
+  const proxyInstallDelayMs = Number(workerData.proxyInstallDelayMs) || 0;
+  const proxyDisposeBody = '  return async function dispose() {\n'
+    + '    globalThis.__tunnelProxyDisposes = (globalThis.__tunnelProxyDisposes || 0) + 1;'
+    + (proxyDisposeDelayMs > 0 ? `\n    await new Promise((resolve) => setTimeout(resolve, ${proxyDisposeDelayMs}));` : '')
+    + '\n  };\n';
   writeFileSync(
     path.join(stubDir, 'index.js'),
     '// 由 test/helpers/worker-entry.js 运行时生成的替身：出口网络由 fetch 桩接管。\n'
-      + 'export function installProxyFromEnvironment() {\n'
-      + '  return async function dispose() {'
-      + (proxyDisposeDelayMs > 0 ? `\n    await new Promise((resolve) => setTimeout(resolve, ${proxyDisposeDelayMs}));` : '')
-      + '\n  };\n'
-      + '}\n',
+      + (proxyInstallDelayMs > 0
+        ? 'export async function installProxyFromEnvironment() {\n'
+          + '  globalThis.__tunnelProxyInstalls = (globalThis.__tunnelProxyInstalls || 0) + 1;\n'
+          + `  await new Promise((resolve) => setTimeout(resolve, ${proxyInstallDelayMs}));\n`
+          + proxyDisposeBody
+          + '}\n'
+        : 'export function installProxyFromEnvironment() {\n'
+          + '  globalThis.__tunnelProxyInstalls = (globalThis.__tunnelProxyInstalls || 0) + 1;\n'
+          + proxyDisposeBody
+          + '}\n'),
   );
   mkdirSync(path.join(proxyRoot, 'host'), { recursive: true });
   process.argv[1] = path.join(proxyRoot, 'host', 'entry.js');
@@ -220,13 +232,22 @@ function fakeCheckHandle() {
 }
 
 // 假内核的统计与崩溃入口：内核退出路径（failFromCoreExit）必须能被测试触发。
-const coreStats = { spawns: 0, terminations: 0, waits: 0 };
+const coreStats = { spawns: 0, terminations: 0, waits: 0, aborts: 0 };
 let activeFakeCore = null;
+const fakeCores = [];
 
 /** 真正的内核进程替身：起 API server；done 默认永不落定，崩溃时可显式结束。 */
-function fakeCoreHandle() {
+function fakeCoreHandle(options = {}) {
   const server = startFakeCoreApi(path.join(workerData.dir, 'config.yaml'));
   coreStats.spawns += 1;
+  // 记录传给 spawn 的 AbortSignal 何时被 abort：apply() 重入时必须中止旧任务，
+  // 否则旧内核/请求还会在后台继续跑（M14）。
+  if (options.signal !== undefined && options.signal !== null) {
+    if (options.signal.aborted === true) coreStats.aborts += 1;
+    else {
+      options.signal.addEventListener('abort', () => { coreStats.aborts += 1; }, { once: true });
+    }
+  }
   let logText = '';
   let resolveDone = null;
   const done = new Promise((resolve) => { resolveDone = resolve; });
@@ -240,6 +261,7 @@ function fakeCoreHandle() {
     },
   };
   activeFakeCore = state;
+  fakeCores.push(state);
   const handle = {
     done,
     collected: {
@@ -272,7 +294,7 @@ const ctx = {
     spawn(options = {}) {
       if (!fakeCore) throw new Error('测试桩不应启动内核');
       const argv = Array.isArray(options.argv) ? options.argv : [];
-      return argv.includes('-t') ? fakeCheckHandle() : fakeCoreHandle();
+      return argv.includes('-t') ? fakeCheckHandle() : fakeCoreHandle(options);
     },
   },
 };
@@ -319,6 +341,10 @@ function call(body) {
 }
 
 parentPort.on('message', async (msg) => {
+  const failure = (error) => ({
+    message: String(error?.message ?? error),
+    code: typeof error?.code === 'string' ? error.code : undefined,
+  });
   // 同一 tick 内并发发出多个请求。
   //
   // 为什么要专门留这个入口：每条 message 是独立事件，微任务队列会在两条之间
@@ -341,7 +367,7 @@ parentPort.on('message', async (msg) => {
       );
       parentPort.postMessage({ id: msg.id, result: results });
     } catch (error) {
-      parentPort.postMessage({ id: msg.id, error: String(error?.message ?? error) });
+      parentPort.postMessage({ id: msg.id, error: failure(error) });
     }
     return;
   }
@@ -360,7 +386,7 @@ parentPort.on('message', async (msg) => {
       const result = await toolDefinition.execute(msg.tool.args, { signal: { throwIfAborted() {} } });
       parentPort.postMessage({ id: msg.id, result });
     } catch (error) {
-      parentPort.postMessage({ id: msg.id, error: String(error?.message ?? error) });
+      parentPort.postMessage({ id: msg.id, error: failure(error) });
     }
     return;
   }
@@ -375,16 +401,32 @@ parentPort.on('message', async (msg) => {
   }
   // 让假内核「真的退出」：覆盖 handle.done → failFromCoreExit 的崩溃路径。
   if (msg.type === 'crashCore') {
-    if (activeFakeCore === null) {
+    const target = Number.isInteger(msg.index) ? fakeCores[msg.index] : activeFakeCore;
+    if (target === undefined || target === null) {
       parentPort.postMessage({ id: msg.id, error: '当前没有运行中的假内核' });
       return;
     }
-    activeFakeCore.crash();
+    target.crash();
     parentPort.postMessage({ id: msg.id, result: { ok: true } });
     return;
   }
   if (msg.type === 'coreStats') {
     parentPort.postMessage({ id: msg.id, result: { ...coreStats } });
+    return;
+  }
+  // 只读运行时探针：用于断言热重载后旧流程没有把句柄/代理写回新实例。
+  if (msg.type === 'runtimeProbe') {
+    const runtime = mod.__testRuntime;
+    parentPort.postMessage({
+      id: msg.id,
+      result: {
+        hasProxyDispose: typeof runtime?.proxyDispose === 'function',
+        hasCoreHandle: runtime?.coreHandle !== null && runtime?.coreHandle !== undefined,
+        phase: runtime?.phase ?? null,
+        proxyInstalls: globalThis.__tunnelProxyInstalls || 0,
+        proxyDisposes: globalThis.__tunnelProxyDisposes || 0,
+      },
+    });
     return;
   }
   if (msg.type === 'sleep') {
@@ -396,7 +438,7 @@ parentPort.on('message', async (msg) => {
     const result = await call(msg.body);
     parentPort.postMessage({ id: msg.id, result });
   } catch (error) {
-    parentPort.postMessage({ id: msg.id, error: String(error?.message ?? error) });
+    parentPort.postMessage({ id: msg.id, error: failure(error) });
   }
 });
 parentPort.postMessage({ id: 0, ready: true });
