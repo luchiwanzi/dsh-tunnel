@@ -273,9 +273,10 @@ export const inject = ['webServer', 'connection', 'subprocess', 'tools'];
 
 export function apply(ctx, config = {}) {
   hostContext = ctx;
-  // 上一实例真正拥有的 config 归属（方案 B）：启动/重载只收掉这个精确
-  // token 对应的文件；无主（可能是用户手动放置）的 config 不在启动时删。
-  const staleConfigOwner = configOwner;
+  // DATA_DIR 是插件独占的运行数据目录：config.yaml 归插件所有，启动/重载
+  // 无论上一实例是否还持有 token，都要清掉可能含凭据的旧文件/崩溃遗留。
+  // 必须捕获旧 epoch，再交给 configChain 校验，避免误删新实例刚写的文件。
+  const previousEpoch = stateEpoch;
   // 内核路径：插件配置优先，其次 DSH_TUNNEL_CORE_PATH 环境变量。
   // README 与校验失败提示里都把环境变量写成兜底出路，这里必须真的读取它，
   // 否则用户照做无效 —— 之前它只出现在文案里，从未被 process.env 读过。
@@ -394,12 +395,10 @@ export function apply(ctx, config = {}) {
   // 旧实例排在 saveChain 上的写盘任务从这里开始作废：重载后的 state 还是空的，
   // 让它们照常执行就是用空状态覆盖磁盘（见 stateEpoch）。
   stateEpoch += 1;
-  // 方案 B 的取舍：apply()/reload 只清理上一实例真正拥有的 config.yaml；
-  // configOwner===null 的无主文件（可能是用户手动放置，或上次异常退出遗留）
-  // 不在启动/重载时自动删除，等用户显式 clear/disconnect 或 shutdown 清理。
-  if (staleConfigOwner !== null) {
-    void removeConfigIfOwner(staleConfigOwner).catch(() => {});
-  }
+  // DATA_DIR 视为插件独占目录：启动/重载清理旧实例拥有的 config.yaml，也清理
+  // configOwner===null 的崩溃遗留/无主文件。按旧实例代号判断，避免把新实例刚
+  // 写入的配置删掉（PR15-04 / 方案 A）。
+  void removeConfigForCleanup(previousEpoch).catch(() => {});
   // 本实例的代号：ready / 定时器 / 连接 / 探测都带上它，旧实例的迟到任务
   // 不能对着新实例的 runtime 继续跑（见 connectInternal 的 assertCurrent）。
   const instanceEpoch = stateEpoch;

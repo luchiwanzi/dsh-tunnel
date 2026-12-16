@@ -1,5 +1,5 @@
 // 复核修订版 PR15-01～06 的行为测试：跨热重载的旧队列任务、代理 env 归属、
-// 同实例 disconnect→connect、旧自检/下载取消、无主 config 清理与其余 await 窗口。
+// 同实例 disconnect→connect、旧自检/下载取消、插件独占 DATA_DIR 的 config 清理与其余 await 窗口。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
@@ -291,7 +291,7 @@ test('重载必须中止旧自检，旧失败结论不能污染新实例（PR15-
   } finally { t.kill(); }
 });
 
-test('无主遗留 config.yaml：clear / disconnect 清理，apply/reapply 不删用户手动放置文件（PR15-05 方案B）', async () => {
+test('插件独占 DATA_DIR：无主遗留 config.yaml 在 clear / disconnect / apply 重载都必须清理（PR15-05 方案A）', async () => {
   const configFile = (t) => `${t.dir}/config.yaml`;
 
   const t1 = await boot({ nodes: [demoNode] });
@@ -317,10 +317,18 @@ test('无主遗留 config.yaml：clear / disconnect 清理，apply/reapply 不�
     await sleep(300);
     assert.equal(
       existsSync(configFile(t3)),
-      true,
-      '方案 B：启动/重载不能自动删除无主（可能是用户手动放置）的 config.yaml',
+      false,
+      '方案 A：DATA_DIR 归插件独占，启动/重载必须清掉无主遗留的 config.yaml',
     );
   } finally { t3.kill(); }
+
+  const t4 = await boot({ nodes: [] });
+  try {
+    await writeFile(configFile(t4), 'secret: x\nproxies: []\n');
+    const res = await t4.call({ action: 'connect' });
+    assert.equal(res.ok, false, '没有订阅时连接失败');
+    assert.equal(existsSync(configFile(t4)), false, '失败连接同样不能把无主遗留 config 留在插件 DATA_DIR');
+  } finally { t4.kill(); }
 });
 
 test('重载落在 selectOnCore 的 await：旧流程必须立即作废（PR15-06）', async () => {
