@@ -648,33 +648,33 @@ async function loadState(expectedEpoch = stateEpoch) {
 /**
  * 把 state 序列化成 state.json 的内容。
  *
- * 快照在**写链任务真正执行时**才取（见 saveState / rememberAutoConnect），
- * 不在调用时取：串行化之后不会再出现「先调的旧快照后落盘」，而执行时取
- * 能让最后一次写入一定带上最新的内存状态。`overrides` 给「还没有提交到
- * state、但要先写盘」的值用（自动连接开关就是这么写的）。
+ * 默认从当前 state 取快照；订阅写入会把候选状态显式传给 saveState，成功提交
+ * 后才替换公共 state。`overrides` 给「还没有提交到 state、但要先写盘」的值用
+ * （自动连接开关就是这么写的）。`snapshot` 为候选状态，不改变公共 state。
  *
  * @param {{autoConnect?: boolean}} [overrides]
+ * @param {object} [snapshot]
  * @returns {string}
  */
-function serializeState(overrides) {
+function serializeState(overrides, snapshot = state) {
   const autoConnect =
     overrides !== undefined && typeof overrides.autoConnect === 'boolean'
       ? overrides.autoConnect
-      : state.autoConnect === true;
+      : snapshot.autoConnect === true;
   return JSON.stringify(
     {
       version: 1,
-      subscriptionUrl: state.subscriptionUrl,
-      updatedAt: state.updatedAt,
-      format: state.format,
-      warnings: state.warnings,
-      userinfo: state.userinfo,
-      hosts: state.hosts,
-      nodes: state.nodes,
-      selected: state.selected,
-      allowInsecure: state.allowInsecure,
-      ipv6: state.ipv6 === true,
-      directHosts: Array.isArray(state.directHosts) ? state.directHosts : [],
+      subscriptionUrl: snapshot.subscriptionUrl,
+      updatedAt: snapshot.updatedAt,
+      format: snapshot.format,
+      warnings: snapshot.warnings,
+      userinfo: snapshot.userinfo,
+      hosts: snapshot.hosts,
+      nodes: snapshot.nodes,
+      selected: snapshot.selected,
+      allowInsecure: snapshot.allowInsecure,
+      ipv6: snapshot.ipv6 === true,
+      directHosts: Array.isArray(snapshot.directHosts) ? snapshot.directHosts : [],
       // 落盘的就是用户设置本身，启动时按它决定要不要自动连接。
       autoConnect,
     },
@@ -709,12 +709,21 @@ function serializeState(overrides) {
  * 两道额外守卫（stateEpoch / stateLoaded）都是纵深防御，不是被单点测试守住的
  * 不变量：`await ready` 与 stateEpoch 在当前用例集里都没有直接覆盖。
  *
- * @param {{replace?: boolean}} [options] replace：本次写的是完整状态（导入订阅、
- *   删除订阅），不是「在已加载状态上改一个字段」，因此不要求先成功读过磁盘。
+ * @param {{replace?: boolean, epoch?: number, nextState?: object}} [options]
+ *   replace：本次写的是完整状态（导入订阅、删除订阅），不要求先成功读过磁盘。
+ *   nextState：候选完整状态（仅 replace 使用）。写盘成功且实例代号仍有效时，
+ *   在同一个 saveChain 任务里原子替换公共 state；失败或重载时公共 state 不变。
  * @returns {Promise<void>}
  */
 function saveState(options = {}) {
   const replace = options.replace === true;
+  const nextState = options.nextState;
+  if (nextState !== undefined && (nextState === null || typeof nextState !== 'object')) {
+    throw new Error('state 候选状态无效');
+  }
+  if (nextState !== undefined && !replace) {
+    throw new Error('state 候选状态只能用于完整写入');
+  }
   // 写盘任务必须带上调用方入队时捕获的实例代号：执行时才读 stateEpoch 会让
   // 旧队列任务冒用新实例身份通过守卫（PR15-01/06）。
   const epoch = options.epoch ?? stateEpoch;
@@ -724,10 +733,21 @@ function saveState(options = {}) {
     if (epoch !== stateEpoch) throw new Error('插件已重新加载，本次状态写入已作废');
     if (runtime.disposed === true) throw cancelledError('插件已卸载');
     if (!stateLoaded && !replace) throw new Error(STATE_NOT_LOADED_MESSAGE);
-    await writeStateFile(serializeState(), epoch);
+    let body;
+    if (nextState !== undefined) {
+      // autoConnect 不属于订阅事务。候选快照可能在并发的开关写盘前就已生成，
+      // 这里必须取本 saveChain 任务执行时的最新已提交值，避免候选提交把用户
+      // 刚保存成功的开关覆盖回旧值。
+      nextState.autoConnect = state.autoConnect === true;
+      body = serializeState(undefined, nextState);
+    } else {
+      body = serializeState();
+    }
+    await writeStateFile(body, epoch);
     // 写盘期间可能发生热重载：旧实例这次写盘即使成功，也不能把新实例的
-    // stateLoaded 守卫翻成 true（新实例可能正处在读盘失败的自救态，A7）。
+    // stateLoaded 守卫翻成 true 或发布候选状态（A7 / 候选状态必须提交到原实例）。
     if (epoch !== stateEpoch) throw new Error('插件已重新加载，本次状态写入已作废');
+    if (nextState !== undefined) state = nextState;
     // replace 写成功之后磁盘与内存一致了：后续的增量写盘要能放行，否则用户
     // 靠「删除订阅 / 重新导入」自救完，下一次点开关还是被拒绝，等于没救活。
     if (replace) stateLoaded = true;
@@ -1612,32 +1632,26 @@ async function importSubscription(rawContent, instanceEpoch = stateEpoch) {
 
 async function applySubscription(result, options, instanceEpoch = stateEpoch) {
   assertInstanceCurrent(instanceEpoch);
-  // 写盘失败时内存必须回到旧订阅：否则回包报失败、界面下一秒心跳却显示新
-  // 订阅，而且之后任意一次成功写盘会把「失败」的导入悄悄落盘（A3）；也不能
-  // 清掉原 lastError（N3 / ISSUE-07）。
-  // 浅拷贝足够：下面赋值的数组字段都是整体替换，不会改到旧引用。
-  const previous = { ...state };
-  state.subscriptionUrl = options.url;
-  state.nodes = result.nodes;
-  state.hosts = result.hosts ?? {};
-  state.format = result.format;
-  state.warnings = [...(result.warnings ?? [])];
-  state.updatedAt = new Date().toISOString();
-  state.userinfo = options.userinfo ?? null;
+  // 先在独立的候选对象上改订阅字段。写盘成功前不碰公共 state：否则并发的
+  // setAutoConnect 会把它当成已提交状态整份序列化，失败的导入也会被它带进
+  // 磁盘（A3 的并发绕过）。saveState 成功时才把候选发布为公共 state。
+  const nextState = { ...state };
+  nextState.subscriptionUrl = options.url;
+  nextState.nodes = result.nodes;
+  nextState.hosts = result.hosts ?? {};
+  nextState.format = result.format;
+  nextState.warnings = [...(result.warnings ?? [])];
+  nextState.updatedAt = new Date().toISOString();
+  nextState.userinfo = options.userinfo ?? null;
   // 不在这里删除 insecure 节点：默认策略由 activeNodes() 在建配置时执行，
   // 这样「允许不安全节点」这个开关才是可逆的 —— 关掉再打开，节点还在。
-  const visible = activeNodes();
-  if (!visible.some((node) => node.name === state.selected)) state.selected = visible[0]?.name ?? '';
+  const visible = nextState.allowInsecure === true
+    ? nextState.nodes
+    : nextState.nodes.filter((node) => node.insecure !== true);
+  if (!visible.some((node) => node.name === nextState.selected)) nextState.selected = visible[0]?.name ?? '';
   // 完整的新订阅数据：写的就是刚刚解析出来的全部内容，不依赖读没读出来磁盘。
   // 这也是「state.json 损坏」之后用户能自救的路径之一，必须放行。
-  try {
-    await saveState({ replace: true, epoch: instanceEpoch });
-  } catch (error) {
-    // 回滚内存，失败的回包与「已生效」不能同时成立。
-    // 写盘期间可能重载：旧实例的回滚不能把旧快照覆盖到新实例的 state 上。
-    if (instanceEpoch === stateEpoch) state = previous;
-    throw error;
-  }
+  await saveState({ replace: true, epoch: instanceEpoch, nextState });
   if (instanceEpoch !== stateEpoch) throw staleOperationError();
   // 写盘已经成功提交的请求在卸载期间按完成处理，不能再倒回去改 runtime.phase。
   if (runtime.disposed) return publicState();
@@ -1651,8 +1665,7 @@ async function applySubscription(result, options, instanceEpoch = stateEpoch) {
 async function clearSubscription(instanceEpoch = stateEpoch) {
   assertInstanceCurrent(instanceEpoch);
   if (runtime.connected) throw new Error('请先断开连接，再删除订阅');
-  const previous = state;
-  state = {
+  const nextState = {
     subscriptionUrl: '',
     nodes: [],
     selected: '',
@@ -1676,13 +1689,7 @@ async function clearSubscription(instanceEpoch = stateEpoch) {
   if (instanceEpoch !== stateEpoch) throw staleOperationError();
   // 用户明确要「清空」，落盘的就是清空后的完整状态：放行。
   // 读不出来磁盘时它同样可用 —— 否则用户被损坏的 state.json 锁死，连删订阅都做不到。
-  try {
-    await saveState({ replace: true, epoch: instanceEpoch });
-  } catch (error) {
-    // 写盘失败就恢复旧状态：不能报失败却已经把订阅从内存里删掉。
-    if (instanceEpoch === stateEpoch) state = previous;
-    throw error;
-  }
+  await saveState({ replace: true, epoch: instanceEpoch, nextState });
   if (instanceEpoch !== stateEpoch) throw staleOperationError();
   if (runtime.disposed) return publicState();
   // 写盘成功后才清旧错误（N3 / ISSUE-07）；失败时 lastError 必须保留。

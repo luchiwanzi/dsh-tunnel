@@ -67,6 +67,8 @@ export async function boot({
   stateWriteDelayMs = 0,
   // 逐次延迟 state.json 的临时文件写入（第 1 次、第 2 次…）：让旧写盘慢、新写盘快（Q4）。
   stateWriteDelays = null,
+  // 让指定序号的 state.json 临时文件写入失败（0 = 第 1 次写入），用于失败并发测试。
+  stateWriteFailAt = null,
   // 延迟 state.json 的 rename（Q3 检查已通过之后），用于命中写盘后复查（A7）。
   stateRenameDelayMs = 0,
   // 入口预置一个可控延迟的遗留 proxyDispose，用于覆盖 teardown 后复查（C7）。
@@ -112,6 +114,7 @@ export async function boot({
       removeConfigDelayMs,
       stateWriteDelayMs,
       stateWriteDelays,
+      stateWriteFailAt,
       stateRenameDelayMs,
       leftoverProxyDisposeDelayMs,
       connectionApi,

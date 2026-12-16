@@ -64,15 +64,24 @@ if (Number(workerData.removeConfigDelayMs) > 0) {
 const stateWriteDelays = Array.isArray(workerData.stateWriteDelays)
   ? workerData.stateWriteDelays.map((ms) => Number(ms) || 0)
   : null;
-if (Number(workerData.stateWriteDelayMs) > 0 || stateWriteDelays !== null) {
+const stateWriteFailAt = Array.isArray(workerData.stateWriteFailAt)
+  ? workerData.stateWriteFailAt.map(Number).filter((index) => Number.isInteger(index) && index >= 0)
+  : [];
+if (Number(workerData.stateWriteDelayMs) > 0 || stateWriteDelays !== null || stateWriteFailAt.length > 0) {
   const realWriteFile = fsPromises.writeFile.bind(fsPromises);
   let tempWriteCount = 0;
   fsPromises.writeFile = async (target, data, options) => {
     if (String(target).endsWith('.tmp')) {
-      const delay = stateWriteDelays !== null
-        ? (stateWriteDelays[tempWriteCount] ?? 0)
-        : Number(workerData.stateWriteDelayMs);
+      const writeIndex = tempWriteCount;
       tempWriteCount += 1;
+      if (stateWriteFailAt.includes(writeIndex)) {
+        const error = new Error(`EPERM: injected failure on state.json temp write #${writeIndex + 1}`);
+        error.code = 'EPERM';
+        throw error;
+      }
+      const delay = stateWriteDelays !== null
+        ? (stateWriteDelays[writeIndex] ?? 0)
+        : Number(workerData.stateWriteDelayMs);
       if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     }
     return realWriteFile(target, data, options);
