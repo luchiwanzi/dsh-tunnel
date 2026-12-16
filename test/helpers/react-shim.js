@@ -116,6 +116,10 @@ export function createRuntime() {
       get tree() {
         return element;
       },
+      /** 只读状态槽快照：供测试断言被隐藏分支的 state（如 loadingError 是否清空）。 */
+      get states() {
+        return root.slots.filter((slot) => slot?.kind === 'state').map((slot) => slot.value);
+      },
       /** 等到当前微任务/定时器触发的渲染都落定。 */
       async flush(ms = 0) {
         if (ms > 0) await new Promise((resolve) => setTimeout(resolve, ms));
