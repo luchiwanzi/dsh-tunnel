@@ -40,6 +40,10 @@ if (Number(workerData.allocatePortsDelayMs) > 0) {
 // 挂起直到 signal abort 或 coreDownloadHangMs 超时（PR15-04/06）。
 if (Number(workerData.coreDownloadHangMs) > 0) {
   Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+  // 同时伪装成 arm64：GitHub x64 runner 会安装 linux-x64 平台包，packagedCorePath
+  // 命中后 ensureCore 不会进入下载分支；linux-arm64 可选包在 x64 上不存在，
+  // 这样无论 Windows/x64 Linux CI 都能稳定走到下载分支。
+  Object.defineProperty(process, 'arch', { value: 'arm64', configurable: true });
 }
 
 // 测试注入点：只延迟 config.yaml 的删除，用于把 failFromCoreExit 的
