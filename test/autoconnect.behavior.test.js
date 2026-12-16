@@ -830,7 +830,6 @@ test('replace 写盘期间重载：旧写盘不能把新实例的 stateLoaded �
   } finally { t.kill(); }
 });
 
-
 test('写盘期间重载：旧实例不能在 rename 前落盘（Q3）', async () => {
   // 初始 autoConnect=false，慢写 1500ms 时点「开启」并在 200ms 时 reapply。
   // 旧实例的写盘即使已经写到临时文件，也必须在 rename 前发现 epoch 变化并放弃，

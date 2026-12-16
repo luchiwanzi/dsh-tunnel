@@ -45,6 +45,33 @@ test('DSH 0.3 没有 Peer 的旧调用形态也必须走 admit 兜底', async ()
 });
 
 
+test('admit 返回 Promise 时也必须按准入结果处理（Q6）', async () => {
+  const t = await boot({ connectionApi: 'dsh3-async' });
+  try {
+    const res = await t.call({ action: 'state' });
+    assert.equal(res.ok, true, JSON.stringify(res));
+  } finally { t.kill(); }
+});
+
+test('admit 返回对象 rejection 时必须归一化成数字状态码（Q6）', async () => {
+  const t = await boot({ connectionApi: 'dsh3-object' });
+  try {
+    const res = await t.call({ action: 'state' });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 403, '对象 rejection 不能原样赋给 statusCode');
+  } finally { t.kill(); }
+});
+
+test('admit 返回非法 rejection 值时按 403 处理（Q6）', async () => {
+  const t = await boot({ connectionApi: 'dsh3-badvalue' });
+  try {
+    const res = await t.call({ action: 'state' });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 403);
+  } finally { t.kill(); }
+});
+
+
 test('非 owner Peer（LiveShare 读者）必须被拒绝（403）', async () => {
   const t = await boot({ connectionApi: 'dsh3', connectionPeerKind: 'viewer' });
   try {

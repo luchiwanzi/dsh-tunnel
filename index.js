@@ -408,9 +408,6 @@ export function apply(ctx, config = {}) {
   stateLoaded = false;
   shutdownPromise = undefined;
   taskQueue = Promise.resolve();
-  // saveChain 与 taskQueue 对称重置：旧链任务已因 epoch 作废，新实例的第一次
-  // 写盘不能排在旧链尾后等它（Q4）；旧任务若已走到 rename 前，由 writeStateFile
-  // 的 epoch 复核阻止落盘（Q3）。
   saveChain = Promise.resolve();
   httpProxyPromise = undefined;
 
@@ -523,7 +520,7 @@ export function apply(ctx, config = {}) {
             const result = await testEgress();
             return { ok: true, message: `出口 IP：${result.ip}（${result.latencyMs} ms）` };
           }
-          throw new Error('action 必须是 status、subscribe、connect、disconnect、select 或 test');
+          throw new Error('action 必须是 status、subscribe、import、connect、disconnect、select 或 test');
         },
       }),
     'tunnel: agent tool',
@@ -1161,12 +1158,16 @@ function statusMessage() {
   const inventory = preview === '' ? '' : `；节点：${preview}${more}`;
   if (runtime.connected) {
     const exit = runtime.exitIp ? `，出口 IP ${runtime.exitIp}` : '';
+    // 探测中/分流回退这类「连接成功但有保留」的事实必须进状态行：智能体唯一
+    // 的状态入口就是它，只写状态页的 warnings 等于对 agent 不可见（A2/C6）。
+    const probe = runtime.egress.status === 'checking' ? '，正在检测出口' : '';
+    const caveat = runtime.lastError ? `；${runtime.lastError}` : '';
     // 出口检测失败时把结论带进状态行：智能体工具与状态页读的是同一份文本，
     // 只说「已连接」会让一次「绿灯但打不开网页」的连接一直挂着。
     if (runtime.egress.status === 'failed' && runtime.egress.message !== null) {
-      return `已连接${location}（本地端口 ${runtime.port}），但出口检测失败：${runtime.egress.message}${inventory}`;
+      return `已连接${location}（本地端口 ${runtime.port}），但出口检测失败：${runtime.egress.message}${caveat}${inventory}`;
     }
-    return `已连接${location}（本地端口 ${runtime.port}${exit}）${inventory}`;
+    return `已连接${location}（本地端口 ${runtime.port}${exit}${probe}）${caveat}${inventory}`;
   }
   if (runtime.phase === 'error' && runtime.lastError) return `未连接：${runtime.lastError}${inventory}`;
   return usable.length > 0
@@ -1177,18 +1178,23 @@ function statusMessage() {
 }
 
 /** 连接层准入：DSH 0.3 用 connection.admit；旧版本用 requestRejection。 */
-function connectionRejection(ctx, req) {
+async function connectionRejection(ctx, req) {
   const connection = ctx.connection;
+  // HTTP 状态码只能是数字：对象/任意值直接赋给 statusCode 会被 Node 抛
+  // ERR_HTTP_INVALID_STATUS_CODE，再被 handleApi 的 catch 吞成 200+ok:false（Q6）。
+  const normalize = (value) => (value === 401 || value === 403 || value === 503 ? value : 403);
   try {
     if (connection && typeof connection.admit === 'function') {
-      const admission = connection.admit(req);
+      // admit 在 DSH 0.3 类型上是同步的，但 Promise 形态也兼容；await 同步值无副作用。
+      const admission = await connection.admit(req);
       if (admission === null || typeof admission !== 'object') return 403;
-      if ('rejection' in admission) return admission.rejection;
+      if ('rejection' in admission) return normalize(admission.rejection);
       if (admission.peer?.principal?.kind !== 'owner') return 403;
       return undefined;
     }
     if (connection && typeof connection.requestRejection === 'function') {
-      return connection.requestRejection(req);
+      const rejection = await connection.requestRejection(req);
+      return rejection === undefined ? undefined : normalize(rejection);
     }
     return 401;
   } catch {
@@ -1201,7 +1207,7 @@ async function handleApi(ctx, req, res, peer, instanceEpoch = stateEpoch) {
     assertInstanceCurrent(instanceEpoch);
     // 新版本 WebServer 已把准入后的 Peer 传进来；旧版本没有 Peer，才在这里补做准入。
     if (peer === undefined) {
-      const rejection = connectionRejection(ctx, req);
+      const rejection = await connectionRejection(ctx, req);
       if (rejection !== undefined) {
         res.statusCode = rejection;
         res.end();
@@ -1598,7 +1604,9 @@ async function importSubscription(rawContent, instanceEpoch = stateEpoch) {
 
 async function applySubscription(result, options, instanceEpoch = stateEpoch) {
   assertInstanceCurrent(instanceEpoch);
-  // 写盘失败时内存必须回到旧订阅，且不能清掉原 lastError（N3 / ISSUE-07）。
+  // 写盘失败时内存必须回到旧订阅：否则回包报失败、界面下一秒心跳却显示新
+  // 订阅，而且之后任意一次成功写盘会把「失败」的导入悄悄落盘（A3）；也不能
+  // 清掉原 lastError（N3 / ISSUE-07）。
   // 浅拷贝足够：下面赋值的数组字段都是整体替换，不会改到旧引用。
   const previous = { ...state };
   state.subscriptionUrl = options.url;
@@ -1617,6 +1625,7 @@ async function applySubscription(result, options, instanceEpoch = stateEpoch) {
   try {
     await saveState({ replace: true, epoch: instanceEpoch });
   } catch (error) {
+    // 回滚内存，失败的回包与「已生效」不能同时成立。
     // 写盘期间可能重载：旧实例的回滚不能把旧快照覆盖到新实例的 state 上。
     if (instanceEpoch === stateEpoch) state = previous;
     throw error;
@@ -1822,6 +1831,9 @@ async function connectInternal(epoch, instanceEpoch) {
   if (instanceEpoch !== stateEpoch) {
     throw new Error('插件已重新加载，本次连接已作废');
   }
+  // 读盘失败时 state 是空的：再往下走会把「读取本地状态失败」覆盖成
+  // 「请先填写订阅链接」，把真实排障线索抹掉（Q5）。
+  if (!stateLoaded) throw new Error(STATE_NOT_LOADED_MESSAGE);
   if (typeof epoch === 'number' && epoch !== runtime.userDisconnectEpoch) throw cancelledError();
   // 这次连接尝试的代号：同一实例内 disconnect→connect 时旧尝试会变成过期流程。
   const connectGeneration = ++runtime.connectGeneration;
@@ -1941,7 +1953,12 @@ async function connectInternal(epoch, instanceEpoch) {
     // 不能因为"没走到成功路径"而复活。
     const warningsAfterCleanup = state.warnings.join('\n');
     if (warningsAfterCleanup !== warningsBefore) {
-      await saveState({ epoch: instanceEpoch });
+      // 提示文案只是提示：写不进磁盘不能把整次连接拖失败（A4）。内存里的
+      // warnings 仍然有效，界面/智能体本轮能看到；下次成功写盘会再落盘。
+      await saveState({ epoch: instanceEpoch }).catch((error) => {
+        const logger = hostContext?.logger;
+        if (logger && typeof logger.warn === 'function') logger.warn('tunnel: 连接提示保存失败（不影响连接）：' + errorMessage(error));
+      });
       throwIfCancelled(instanceEpoch, connectGeneration);
     }
     const { hosts, pinned } = await resolveProxyServers(nodesInUse, state.hosts);
@@ -1969,7 +1986,10 @@ async function connectInternal(epoch, instanceEpoch) {
     }
     // 追加了丢弃提示才需要再落一次盘。
     if (state.warnings.join('\n') !== warningsAfterCleanup) {
-      await saveState({ epoch: instanceEpoch });
+      await saveState({ epoch: instanceEpoch }).catch((error) => {
+        const logger = hostContext?.logger;
+        if (logger && typeof logger.warn === 'function') logger.warn('tunnel: 连接提示保存失败（不影响连接）：' + errorMessage(error));
+      });
       throwIfCancelled(instanceEpoch, connectGeneration);
     }
     await writeConfigOwned(configToken, text);
@@ -2229,7 +2249,17 @@ async function diagnoseConfig(corePath, nodes, instanceEpoch = stateEpoch, signa
   const note = `已自动移除 ${badNames.size} 个无法使用的节点（${[...badNames].slice(0, 5).join('、')}${badNames.size > 5 ? ' 等' : ''}），请重新点击连接`;
   state.warnings = [note, ...state.warnings].slice(0, 8);
   runtime.lastError = `${lines.join('；')}。${note}`;
-  await saveState({ epoch: instanceEpoch }).catch(() => {});
+  try {
+    await saveState({ epoch: instanceEpoch });
+  } catch (error) {
+    // 重载发生在保存期间：旧流程不能把失败写进新实例的 lastError。
+    assertInstanceCurrent(instanceEpoch);
+    // 自检可以继续，但不能假装清理已保存（Q7）：内存已删节点、磁盘没删，
+    // 下次启动读回来会再次自检、再次删除。把失败写进本轮状态行，不落盘。
+    const logger = hostContext?.logger;
+    if (logger && typeof logger.warn === 'function') logger.warn('tunnel: 自动清理不可用节点保存失败：' + errorMessage(error));
+    runtime.lastError = `${runtime.lastError ?? ''}；清理结果保存失败：${errorMessage(error)}（下次启动可能再次出现）`;
+  }
   assertInstanceCurrent(instanceEpoch);
 
   if (state.nodes.length === 0) {

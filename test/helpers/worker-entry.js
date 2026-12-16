@@ -96,8 +96,10 @@ if (fakeCore) {
   // 不用联网，也不依赖本机 ~/.dsh/tunnel。
   const dummy = Buffer.alloc(1_100_000, 0);
   mkdirSync(workerData.dir, { recursive: true });
-  writeFileSync(path.join(workerData.dir, 'GeoSite.dat'), dummy);
-  writeFileSync(path.join(workerData.dir, 'GeoIP.dat'), dummy);
+  if (workerData.missingGeodata !== true) {
+    writeFileSync(path.join(workerData.dir, 'GeoSite.dat'), dummy);
+    writeFileSync(path.join(workerData.dir, 'GeoIP.dat'), dummy);
+  }
   process.env.DSH_TUNNEL_GEODATA_DIR = workerData.dir;
 
   // 插件通过 process.argv[1] 的上级目录找 @deepseek-ai/dsh-http-proxy（DSH
@@ -382,7 +384,15 @@ const ctx = {
   webServer: { register({ handler }) { apiHandler = handler; return () => {}; } },
   tools: { register(tool) { toolDefinition = tool; return () => {}; } },
   connection: String(workerData.connectionApi).startsWith('dsh3')
-    ? { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+    ? {
+        admit: () => {
+          const mode = String(workerData.connectionApi);
+          if (mode === 'dsh3-async') return Promise.resolve({ peer: { principal: { kind: 'owner' } } });
+          if (mode === 'dsh3-object') return { rejection: { code: 403 } };
+          if (mode === 'dsh3-badvalue') return { rejection: 'nope' };
+          return { peer: { principal: { kind: 'owner' } } };
+        },
+      }
     : { requestRejection: () => undefined },
   subprocess: {
     spawn(options = {}) {

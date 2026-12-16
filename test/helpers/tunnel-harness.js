@@ -73,7 +73,10 @@ export async function boot({
   leftoverProxyDisposeDelayMs = 0,
   // 宿主 Connection API：legacy（requestRejection）或 dsh3（admit + Peer）。
   connectionApi = 'legacy',
+  // WebServer 传入的 Peer 身份：owner 或 viewer。
   connectionPeerKind = 'owner',
+  // 假装运维目录里没有 GeoSite/GeoIP：走 mihomo 的「外部目录缺失」分支（A2）。
+  missingGeodata = false,
 } = {}) {
   seq += 1;
   const dir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-w' + seq + '-'));
@@ -113,6 +116,7 @@ export async function boot({
       leftoverProxyDisposeDelayMs,
       connectionApi,
       connectionPeerKind,
+      missingGeodata,
     },
   });
 
