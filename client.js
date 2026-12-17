@@ -502,7 +502,12 @@ window.__ModuleLoader__.load({
         if (snapshot === null) return;
         // 后端自己变化（agent、崩溃、自动连接）时，旧的「完成」提示可能和
         // 当前状态相反：绿色「已连接」不能挂在「需要处理」旁边（B2）。
-        if ((noticeMeta.kind === 'connected' && snapshot.connected !== true) || (noticeMeta.kind === 'disconnected' && snapshot.connected === true) || snapshot.phase === 'error') {
+        // 已断开提示在后台/agent 自动进入连接阶段（preparing/downloading/starting）时
+        // 必须失效，否则旧的「已断开」会与「正在准备…」同屏（R-10）。
+        const reconnecting = snapshot.phase === 'preparing' || snapshot.phase === 'downloading' || snapshot.phase === 'starting';
+        if ((noticeMeta.kind === 'connected' && snapshot.connected !== true)
+          || (noticeMeta.kind === 'disconnected' && (snapshot.connected === true || reconnecting))
+          || snapshot.phase === 'error') {
           noticeMeta.kind = '';
           setNotice('');
         }
@@ -793,7 +798,9 @@ window.__ModuleLoader__.load({
           // 但残留在状态里，未来 snapshot 回到 null 或复用 loadingError 时会显示旧错。
           setLoadingError('');
         } catch (reason) {
-          setError(reason instanceof Error ? reason.message : String(reason));
+          // 加载页的重试失败属于加载错误，不能写进操作错误条：否则后续心跳
+          // 成功只清 loadingError，正常页面会长期残留红色「操作失败」（R-09）。
+          setLoadingError(reason instanceof Error ? reason.message : String(reason));
         }
       }
 

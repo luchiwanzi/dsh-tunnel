@@ -1,4 +1,4 @@
-// 复核修订版 PR15-01～06 的行为测试：跨热重载的旧队列任务、代理 env 归属、
+﻿// 复核修订版 PR15-01～06 的行为测试：跨热重载的旧队列任务、代理 env 归属、
 // 同实例 disconnect→connect、旧自检/下载取消、插件独占 DATA_DIR 的 config 清理与其余 await 窗口。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -394,5 +394,28 @@ test('重载落在 ensureCore 下载：旧下载必须随 connectAbort 中止，
     assert.equal(state.phase, 'idle');
     const probe = await t.runtimeProbe();
     assert.ok(probe.coreDownloadAborts >= 1, 'fetch 必须收到 abort signal');
+  } finally { t.kill(); }
+});
+
+
+test('R-03 M13：重载落在 selectOnCore 的 await 后，旧流程不得改写新实例 selected/内存/磁盘', async () => {
+  const t = await boot({ fakeCore: true, egress: 'ok', nodes: [demoNode, secondNode] });
+  try {
+    const connected = await t.call({ action: 'connect' }, 15_000);
+    assert.equal(connected.ok, true, JSON.stringify(connected));
+    assert.equal((await t.state()).selected, 'demo');
+    const before = await t.coreStats();
+    await t.armSelectReload();
+    const pending = t.call({ action: 'select', name: 'second' }, 15_000);
+    const res = await pending;
+    assert.equal(res.ok, false, '旧 select 必须失败');
+    assert.match(res.error?.message ?? '', /插件已重新加载，本次操作已作废/);
+    assert.notEqual(res.error?.code, 'tunnel-cancelled', '重载 stale 不能被误归为卸载取消');
+    await sleep(100);
+    const state = await t.state();
+    assert.equal(state.selected, 'demo', '新实例内存 selected 必须保持旧值');
+    const disk = await t.disk();
+    assert.equal(disk.selected, 'demo', '磁盘 selected 必须保持旧值');
+    assert.ok((await t.coreStats()).selects >= before.selects + 1, '旧实例确实调用了 selectOnCore 才被 stale 守卫拦下');
   } finally { t.kill(); }
 });

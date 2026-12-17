@@ -5,6 +5,7 @@
 // 来说足够，且不会触发那层限制。
 import { parentPort, workerData } from 'node:worker_threads';
 import { Readable } from 'node:stream';
+import { syncBuiltinESMExports } from 'node:module';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, promises as fsPromises } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -15,6 +16,7 @@ import { pathToFileURL } from 'node:url';
 const fakeCore = workerData.fakeCore === true;
 let egressMode = typeof workerData.egress === 'string' ? workerData.egress : 'ok';
 const egressCounter = { value: 0 };
+const subscriptionStallRequests = { value: 0 };
 
 process.env.DSH_TUNNEL_DATA_DIR = workerData.dir;
 
@@ -106,6 +108,15 @@ const stateRenameFailures = Array.isArray(workerData.stateRenameFailures)
       count: Number.isInteger(item.count) && item.count > 0 ? item.count : 1,
     }))
   : [];
+// 记录 renameWithRetry 的退避时长，测试可据此在两次尝试之间安排重载。
+if (Number(workerData.stateRetryDelayMs) > 0) {
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, delay, ...args) => originalSetTimeout(
+    callback,
+    delay === 20 || delay === 40 ? Number(workerData.stateRetryDelayMs) : delay,
+    ...args,
+  );
+}
 if (Number(workerData.stateRenameDelayMs) > 0 || stateRenameDelays !== null || stateRenameFailures.length > 0) {
   const realRename = fsPromises.rename.bind(fsPromises);
   let stateRenameCount = 0;
@@ -158,11 +169,25 @@ if (fakeCore) {
   // 不用联网，也不依赖本机 ~/.dsh/tunnel。
   const dummy = Buffer.alloc(1_100_000, 0);
   mkdirSync(workerData.dir, { recursive: true });
+  const geoSiteDir = workerData.externalGeodata === true ? `${workerData.dir}-geo` : workerData.dir;
+  mkdirSync(geoSiteDir, { recursive: true });
   if (workerData.missingGeodata !== true) {
-    writeFileSync(path.join(workerData.dir, 'GeoSite.dat'), dummy);
-    writeFileSync(path.join(workerData.dir, 'GeoIP.dat'), dummy);
+    writeFileSync(path.join(geoSiteDir, 'GeoSite.dat'), dummy);
+    writeFileSync(path.join(geoSiteDir, 'GeoIP.dat'), dummy);
   }
-  process.env.DSH_TUNNEL_GEODATA_DIR = workerData.dir;
+  process.env.DSH_TUNNEL_GEODATA_DIR = geoSiteDir;
+  if (workerData.externalGeodata === true) {
+    // 外部目录与内核 DATA_DIR 分开：内核目录为空，ensureGeodata 需走外部分支
+    // 的真实拷贝/摘要路径。R-04 取消测试靠 chmod 延迟把拷贝停在 await。
+    globalThis.__tunnelExternalGeodataHold = true;
+    const realChmodExternal = fsPromises.chmod.bind(fsPromises);
+    fsPromises.chmod = async (target, mode) => {
+      if (String(target).endsWith('.tmp') && globalThis.__tunnelExternalGeodataHold === true) {
+        await new Promise((resolve) => setTimeout(resolve, 800));
+      }
+      return realChmodExternal(target, mode);
+    };
+  }
 
   // 插件通过 process.argv[1] 的上级目录找 @deepseek-ai/dsh-http-proxy（DSH
   // 宿主里它由宿主提供）。测试环境没有这个包，在**临时目录**里生成本地替身：
@@ -197,6 +222,7 @@ if (fakeCore) {
     '  set("no_proxy", got("no_proxy"));',
     '  set("NO_PROXY", got("no_proxy"));',
     '  globalThis.__tunnelProxyTarget = got("http_proxy") || null;',
+    '  if (globalThis.__tunnelShutdownOnProxyInstall === true) { queueMicrotask(() => queueMicrotask(() => globalThis.__tunnelTriggerShutdown?.())); }',
     '  return async function dispose() {',
     '    globalThis.__tunnelProxyDisposes = (globalThis.__tunnelProxyDisposes || 0) + 1;',
     ...(proxyDisposeDelayMs > 0 ? [`    await new Promise((resolve) => setTimeout(resolve, ${proxyDisposeDelayMs}));`] : []),
@@ -218,6 +244,36 @@ if (fakeCore) {
 // 请求仍走真实 fetch。这样 connectInternal 的其它步骤保持真实行为。
 const realFetch = globalThis.fetch.bind(globalThis);
 const EGRESS_HOSTS = ['ifconfig.me', 'api.ipify.org', 'ipinfo.io'];
+const realHttpRequest = http.request;
+if (workerData.subscriptionStall === true) {
+  // 只用于已通过真实 SSRF 校验的公网文档地址：底层连接改到本地测试服务器，
+  // 但响应头发出后正文永不结束，用来覆盖 readCapped 的取消分支。
+  const sockets = new Set();
+  const stallServer = http.createServer((req, res) => {
+    subscriptionStallRequests.value += 1;
+    res.writeHead(200, { 'content-type': 'text/yaml', 'content-length': '9999' });
+    res.write('proxies:\n  - name: stalled\n    type: ss\n    server: 1.2.3.4\n    port: 8388\n');
+  });
+  stallServer.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => stallServer.listen(0, '127.0.0.1', resolve));
+  const stallPort = stallServer.address().port;
+  http.request = function stallRequest(urlOrOptions, ...rest) {
+    const host = typeof urlOrOptions === 'string'
+      ? new URL(urlOrOptions).hostname
+      : String(urlOrOptions?.host ?? '').split(':')[0];
+    if (host === '93.184.216.34') {
+      if (typeof urlOrOptions === 'string') {
+        return realHttpRequest({ host: '127.0.0.1', port: stallPort, path: '/sub', method: 'GET' }, ...rest);
+      }
+      return realHttpRequest({ ...urlOrOptions, host: '127.0.0.1', port: stallPort, path: '/sub', createConnection: undefined }, ...rest);
+    }
+    return realHttpRequest(urlOrOptions, ...rest);
+  };
+  syncBuiltinESMExports();
+}
 const abortError = () => {
   const error = new Error('The operation was aborted');
   error.name = 'AbortError';
@@ -239,6 +295,17 @@ function withAbort(promise, signal) {
 globalThis.fetch = (input, init) => {
   const url = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : String(input));
   globalThis.__tunnelFetchCalls = (globalThis.__tunnelFetchCalls || 0) + 1;
+  // R-03 M13 的精确时序：在 selectOnCore 的 coreFetch 拿到响应、尚未返回给
+  // selectNode 时触发重载。这样 await 正常 resolve，能真正走到 await 后的实例
+  // 代号复查（若直接 terminate 旧内核，fetch 会以流错误 reject，走不到该复查）。
+  if (globalThis.__tunnelArmedSelectReload === true
+    && init?.method === 'PUT' && /\/proxies\/[^/]+$/.test(url)) {
+    globalThis.__tunnelArmedSelectReload = false;
+    return realFetch(input, init).then((response) => {
+      if (response.ok) activate();
+      return response;
+    });
+  }
   const coreDownloadHangMs = Number(workerData.coreDownloadHangMs) || 0;
   if (coreDownloadHangMs > 0 && url.includes('/mihomo/releases/download/')) {
     globalThis.__tunnelCoreDownloadStarts = (globalThis.__tunnelCoreDownloadStarts || 0) + 1;
@@ -312,12 +379,18 @@ function startFakeCoreApi(configPath) {
         send(504, { message: 'Timeout' });
         return;
       }
-      send(200, { delay: 12 });
+      const delayMs = Number(workerData.nodeDelayMs) || 0;
+      if (delayMs > 0) setTimeout(() => send(200, { delay: 12 }), delayMs);
+      else send(200, { delay: 12 });
       return;
     }
     if (url.pathname.startsWith('/proxies/')) {
        if (req.method === 'PUT') {
            coreStats.selects += 1;
+           if (workerData.selectFail === true) {
+             send(502, { message: 'injected select failure' });
+             return;
+           }
            const delayMs = Number(workerData.selectDelayMs) || 0;
            if (delayMs > 0) setTimeout(() => send(204, undefined), delayMs);
            else send(204, undefined);
@@ -443,6 +516,18 @@ function fakeCoreHandle(options = {}) {
 // 卸载」竞态（F4），而不是把所有实例的 disposer 混在一起调用。
 const effectDisposersByInstance = [];
 let currentEffectDisposers = null;
+globalThis.__tunnelShutdownOnProxyInstall = workerData.shutdownOnProxyInstall === true;
+globalThis.__tunnelTriggerShutdown = () => {
+  const list = effectDisposersByInstance[effectDisposersByInstance.length - 1] || [];
+  for (const fn of list) {
+    try {
+      const result = fn();
+      if (result !== undefined && typeof result.catch === 'function') result.catch(() => {});
+    } catch {
+      // ignore
+    }
+  }
+};
 const ctx = {
   logger: { info: () => {}, warn: () => {}, error: () => {} },
   effect(fn) {
@@ -605,6 +690,11 @@ parentPort.on('message', async (msg) => {
     parentPort.postMessage({ id: msg.id, result: { mode: egressMode } });
     return;
   }
+  if (msg.type === 'armSelectReload') {
+    globalThis.__tunnelArmedSelectReload = true;
+    parentPort.postMessage({ id: msg.id, result: { ok: true } });
+    return;
+  }
   // 让假内核「真的退出」：覆盖 handle.done → failFromCoreExit 的崩溃路径。
   if (msg.type === 'crashCore') {
     const target = Number.isInteger(msg.index) ? fakeCores[msg.index] : activeFakeCore;
@@ -649,6 +739,7 @@ parentPort.on('message', async (msg) => {
         fetchCalls: globalThis.__tunnelFetchCalls || 0,
         stateRenames: globalThis.__tunnelStateRenames || 0,
         stateChmods: globalThis.__tunnelStateChmods || 0,
+        subscriptionStallRequests: subscriptionStallRequests.value,
         applyInstances: effectDisposersByInstance.length,
       },
     });

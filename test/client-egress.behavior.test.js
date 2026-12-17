@@ -469,6 +469,68 @@ test('删除订阅后 autoConnect 仍为 true 时，开关必须还能关掉（C
   }
 });
 
+test('R-09：首次加载失败 → 重试仍失败 → 心跳成功，正常页面不得残留红色错误条', async () => {
+  let count = 0;
+  const harness = mountSettings(null, 'zh', () => {
+    count += 1;
+    if (count <= 2) return Promise.reject(new Error('backend not ready'));
+    return Promise.resolve({ ok: true, json: async () => ({ ok: true, state: baseState() }) });
+  });
+  try {
+    await harness.view.flush();
+    assert.match(textOf(harness.view.tree), /backend not ready/);
+    const retry = findByText(harness.view.tree, '重试');
+    assert.ok(retry !== null, '加载失败必须给重试入口');
+    retry.props.onClick();
+    await harness.view.flush(30);
+    assert.match(textOf(harness.view.tree), /backend not ready/, '重试仍失败时加载页继续显示原因');
+    await harness.view.flush(2300);
+    const text = textOf(harness.view.tree);
+    assert.match(text, /未连接/, '心跳成功后进入正常页面');
+    assert.doesNotMatch(text, /操作失败/, '加载期重试失败不能写进操作错误条并长期残留');
+    assert.equal(
+      find(harness.view.tree, (node) => typeof node.props?.className === 'string' && node.props.className.includes('dshtunnel-alert error')),
+      null,
+      '正常页面不能有红色错误条',
+    );
+  } finally {
+    harness.restore();
+  }
+});
+
+test('R-10：用户断开提示在后端自动进入 preparing/downloading/starting 时必须失效', async () => {
+  for (const phase of ['preparing', 'downloading', 'starting']) {
+    let backendPhase = 'connected';
+    const harness = mountSettings((body) => {
+      if (body.action === 'disconnect') {
+        backendPhase = 'idle';
+        return baseState({ phase: 'idle' });
+      }
+      if (body.action === 'state') {
+        return backendPhase === 'connected'
+          ? baseState({ phase: 'connected', connected: true, port: 17900, egress: { status: 'ok', message: null, latencyMs: 20 } })
+          : baseState({ phase: backendPhase });
+      }
+      return baseState();
+    });
+    try {
+      await harness.view.flush();
+      const disconnect = findByText(harness.view.tree, '断开');
+      assert.ok(disconnect !== null, '前提：已连接时可断开');
+      disconnect.props.onClick();
+      await harness.view.flush(30);
+      assert.match(textOf(harness.view.tree), /已断开，已恢复直连/);
+      backendPhase = phase;
+      await harness.view.flush(2300);
+      const text = textOf(harness.view.tree);
+      assert.match(text, /取消/, `后端进入 ${phase} 后应显示连接进度/取消按钮`);
+      assert.doesNotMatch(text, /已断开，已恢复直连/, `${phase} 阶段旧「已断开」提示必须消失`);
+    } finally {
+      harness.restore();
+    }
+  }
+});
+
 
 test('取消后立刻重连：旧 connect 回包不能清掉新请求的 busy（B1）', async () => {
   const pending = [];
