@@ -236,20 +236,34 @@ test('卸载落在 in-flight setIpv6 写盘：盘面保持旧值并返回取消�
 test('旧连接 cleanup 晚于新 install：旧 dispose 不得清掉新连接 env（U7）', async () => {
   const t = await boot({
     fakeCore: true,
-    proxyInstallDelayMs: 300,
-    coreWaitForExitMs: 900,
+    proxyInstallDelayMs: 100,
+    coreWaitForExitMs: 1_900,
     egress: 'ok',
   });
   try {
     const oldConnect = t.call({ action: 'connect' }, 8_000);
+    let oldSettled = false;
+    const oldResult = oldConnect.then((result) => {
+      oldSettled = true;
+      return result;
+    });
     await waitUntil(async () => (await t.runtimeProbe()).proxyInstalls >= 1, '旧连接的 install 开始');
     await t.crashCore(0);
-    await waitUntil(async () => (await t.coreStats()).waits >= 1, '旧连接进入 waitForExit');
+    // 等 failFromCoreExit 的清理落定、旧连接进入 cleanupStaleConnect 的 waitForExit。
+    // 同实例的 connect 会被 taskQueue 串行挡住；必须热重载重置队列后才能让新
+    // install 越过旧 cleanup，真正命中代理归属守卫（U7）。
+    await waitUntil(async () => {
+      const probe = await t.runtimeProbe();
+      const stats = await t.coreStats();
+      return stats.waits >= 1 && probe.hasCoreHandle === false && probe.phase === 'error';
+    }, '旧连接进入 waitForExit 且 failFromCoreExit 已落定');
+    await t.reapply();
 
     const freshConnect = t.call({ action: 'connect' }, 8_000);
     const fresh = await freshConnect;
     assert.equal(fresh.ok, true, JSON.stringify(fresh));
-    const failed = await oldConnect;
+    assert.equal(oldSettled, false, '新连接必须先于旧 cleanup 完成，才算命中归属守卫竞态窗口');
+    const failed = await oldResult;
     assert.equal(failed.ok, false, '旧连接必须因内核退出而失败');
     assert.match(failed.error?.message ?? '', /mihomo 已退出/);
 
