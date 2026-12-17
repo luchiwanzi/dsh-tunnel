@@ -177,9 +177,9 @@ test('出口检测失败时从「已连接」降级显示，并把原因摆到�
   try {
     await harness.view.flush();
     const text = textOf(harness.view.tree);
-    assert.match(text, /已连接，但出口不通/);
+    assert.match(text, /已连接，但出口异常/);
     assert.match(text, /出口异常/);
-    assert.match(text, /出口检测未通过/);
+    assert.match(text, /出口异常/);
     assert.ok(text.includes(message), '失败原因必须完整展示');
   } finally {
     harness.restore();
@@ -209,7 +209,7 @@ test('出口检测进行中时继续轮询，拿到失败结果后页面自动�
     assert.doesNotMatch(textOf(harness.view.tree), /出口异常/, '探测中先保持已连接');
     await harness.view.flush(900);
     const text = textOf(harness.view.tree);
-    assert.match(text, /已连接，但出口不通/);
+    assert.match(text, /已连接，但出口异常/);
     assert.ok(text.includes(message));
   } finally {
     harness.restore();
@@ -234,12 +234,12 @@ test('出口正常时保持绿色「已连接」，不出现降级提示', async
   }
 });
 
-test('首次连接耗时文案与实测一致（中文 1～2 分钟 / 英文 1–2 minutes）', async () => {
+test('首次连接耗时文案与实测一致（中文 最长约 3 分钟 / 英文 up to about 3 minutes）', async () => {
   const zh = mountSettings(() => baseState({ phase: 'preparing', geodataReady: false }), 'zh');
   try {
     await zh.view.flush();
-    assert.match(textOf(zh.view.tree), /1～2 分钟/);
-    assert.doesNotMatch(textOf(zh.view.tree), /30～60 秒/);
+    assert.match(textOf(zh.view.tree), /最长约 3 分钟/);
+    assert.doesNotMatch(textOf(zh.view.tree), /1～2 分钟/);
   } finally {
     zh.restore();
   }
@@ -247,8 +247,8 @@ test('首次连接耗时文案与实测一致（中文 1～2 分钟 / 英文 1�
   const en = mountSettings(() => baseState({ phase: 'preparing', geodataReady: false }), 'en');
   try {
     await en.view.flush();
-    assert.match(textOf(en.view.tree), /1–2 minutes/);
-    assert.doesNotMatch(textOf(en.view.tree), /30–60s/);
+    assert.match(textOf(en.view.tree), /up to about 3 minutes/);
+    assert.doesNotMatch(textOf(en.view.tree), /1–2 minutes/);
   } finally {
     en.restore();
   }
@@ -283,13 +283,13 @@ test('「出口异常」警告条可以关闭，且不会重复横幅前缀（A2
   try {
     await harness.view.flush();
     const text = textOf(harness.view.tree);
-    assert.match(text, /出口检测未通过/);
+    assert.match(text, /出口异常/);
     assert.doesNotMatch(text, /出口检测未通过: 出口检测失败/, '标题与正文不能重复「出口检测失败」');
     const dismiss = findByText(harness.view.tree, '×');
     assert.ok(dismiss !== null, '警告条必须有关闭按钮');
     dismiss.props.onClick();
     await harness.view.flush();
-    assert.doesNotMatch(textOf(harness.view.tree), /出口检测未通过/, '关闭后警告条必须消失');
+    assert.doesNotMatch(textOf(harness.view.tree), /出口异常: /, '关闭后警告条必须消失');
   } finally {
     harness.restore();
   }
@@ -388,7 +388,7 @@ test('出口探测失败时只出现黄色降级提示，不出现红色「操�
     // 心跳把 egress=checking → failed 同步回来。
     await harness.view.flush(2300);
     const text = textOf(harness.view.tree);
-    assert.match(text, /出口检测未通过/, '失败要显示黄色警告条');
+    assert.match(text, /出口异常/, '失败要显示黄色警告条');
     assert.doesNotMatch(text, /操作失败/, '后端探测失败不是前端操作失败，不能出红条');
     assert.equal(
       find(harness.view.tree, (node) => typeof node.props?.className === 'string' && node.props.className.includes('dshtunnel-alert error')),
@@ -467,4 +467,169 @@ test('删除订阅后 autoConnect 仍为 true 时，开关必须还能关掉（C
   } finally {
     harness.restore();
   }
+});
+
+
+test('取消后立刻重连：旧 connect 回包不能清掉新请求的 busy（B1）', async () => {
+  const pending = [];
+  const harness = mountSettings(null, 'zh', (body, _count, requests) => {
+    if (body.action === 'state') {
+      const hasConnect = requests.some((item) => item.action === 'connect');
+      return { ok: true, json: async () => ({ ok: true, state: baseState({ phase: hasConnect ? 'starting' : 'idle' }) }) };
+    }
+    if (body.action === 'connect') return new Promise((resolve) => { pending.push(resolve); });
+    if (body.action === 'disconnect') return { ok: true, json: async () => ({ ok: true, state: baseState({ phase: 'idle' }) }) };
+    return { ok: true, json: async () => ({ ok: true, state: baseState() }) };
+  });
+  try {
+    await harness.view.flush();
+    findByText(harness.view.tree, '连接').props.onClick();
+    await harness.view.flush();
+    findByText(harness.view.tree, '取消').props.onClick();
+    await harness.view.flush();
+
+    findByText(harness.view.tree, '连接').props.onClick();
+    await harness.view.flush();
+    assert.ok(findByText(harness.view.tree, '取消') !== null, '第二次 connect 进行中');
+
+    // 第一次 connect 现在才回「已取消」：它的 finally 不能把第二次的 busy 清掉。
+    pending[0]({ ok: false, json: async () => ({ ok: false, error: { code: 'tunnel-cancelled', message: '连接已取消' } }) });
+    await harness.view.flush();
+    assert.ok(findByText(harness.view.tree, '取消') !== null, '旧回包不能把新请求的 busy 清成空闲');
+  } finally { harness.restore(); }
+});
+
+test('首次 state 失败后心跳成功，不能一直挂着红色操作失败（B2）', async () => {
+  const harness = mountSettings((_body, count) => {
+    if (count === 1) throw new Error('backend not ready');
+    return baseState();
+  });
+  try {
+    await harness.view.flush();
+    assert.match(textOf(harness.view.tree), /backend not ready/);
+    await harness.view.flush(2300);
+    const text = textOf(harness.view.tree);
+    assert.doesNotMatch(text, /backend not ready/, '拿到快照后加载错误必须消失');
+    assert.equal(
+      find(harness.view.tree, (node) => typeof node.props?.className === 'string' && node.props.className.includes('dshtunnel-alert error')),
+      null,
+      '不能挂红色错误条',
+    );
+  } finally { harness.restore(); }
+});
+
+test('后端崩溃后，旧的绿色「已连接」完成提示必须消失（B2）', async () => {
+  let crashed = false;
+  const harness = mountSettings((body) => {
+    if (crashed) return baseState({ phase: 'error', connected: false, lastError: 'mihomo 已退出' });
+    if (body.action === 'connect') return baseState({ phase: 'connected', connected: true, port: 17900, egress: { status: 'ok', message: null, latencyMs: 1 } });
+    return baseState({ phase: 'idle' });
+  });
+  try {
+    await harness.view.flush();
+    findByText(harness.view.tree, '连接').props.onClick();
+    await harness.view.flush();
+    assert.match(textOf(harness.view.tree), /已连接/, '连接成功提示先出现');
+    crashed = true;
+    await harness.view.flush(2300);
+    const text = textOf(harness.view.tree);
+    assert.match(text, /需要处理|错误/, '状态行应已变成错误');
+    assert.doesNotMatch(text, /完成: 已连接/, '旧的成功提示不能挂在错误状态旁边');
+  } finally { harness.restore(); }
+});
+
+test('订阅没给 total 时流量显示未知，不能断言「不限量」（B4）', async () => {
+  const harness = mountSettings(() => baseState({
+    subscription: {
+      ...baseState().subscription,
+      userinfo: { upload: 1024, download: 2048 },
+    },
+  }));
+  try {
+    await harness.view.flush();
+    const text = textOf(harness.view.tree);
+    assert.doesNotMatch(text, /不限量/, '没有 total 字段不能断言不限量');
+    assert.match(text, /未知|unknown/i);
+  } finally { harness.restore(); }
+});
+
+test('筛选无匹配时显示空态提示（B5）', async () => {
+  const harness = mountSettings(() => baseState());
+  try {
+    await harness.view.flush();
+    const search = find(harness.view.tree, (node) => node.type === 'input' && node.props?.type === 'search');
+    assert.ok(search !== null);
+    search.props.onChange({ target: { value: 'no-such-node' } });
+    await harness.view.flush();
+    assert.match(textOf(harness.view.tree), /没有匹配的节点/, '不能只剩一个空白列表');
+  } finally { harness.restore(); }
+});
+
+test('状态/结果有 live region，主输入框有可访问名（B6）', async () => {
+  const harness = mountSettings(() => baseState());
+  try {
+    await harness.view.flush();
+    const live = find(harness.view.tree, (node) => typeof node.props?.['aria-live'] === 'string');
+    assert.ok(live !== null, '状态/结果必须有 aria-live');
+    assert.equal(live.props.role, 'status');
+    const url = find(harness.view.tree, (node) => node.type === 'input' && node.props?.type === 'url');
+    assert.ok(url !== null);
+    assert.ok(typeof url.props['aria-label'] === 'string' && url.props['aria-label'] !== '', '订阅链接输入框要有可访问名');
+    const direct = find(harness.view.tree, (node) => node.type === 'input' && node.props?.['aria-label'] === '直连域名');
+    assert.ok(direct !== null, '直连输入框要有可访问名');
+  } finally { harness.restore(); }
+});
+
+
+test('出口异常时三处术语与副标题必须一致（T1）', async () => {
+  const message = '检测服务被拦截';
+  const harness = mountSettings(() => baseState({
+    phase: 'connected', connected: true, port: 17900,
+    egress: { status: 'failed', message, latencyMs: null },
+  }));
+  try {
+    await harness.view.flush();
+    const text = textOf(harness.view.tree);
+    assert.match(text, /已连接，但出口异常/);
+    assert.match(text, /出口异常/);
+    assert.doesNotMatch(text, /出口检测未通过|出口不通/, '同一屏不能出现三种术语');
+    assert.match(text, /未能确认出口流量/, '副标题要与出口异常一致');
+    assert.doesNotMatch(text, /本地混合代理已生效/, '不能同时说代理已生效');
+  } finally { harness.restore(); }
+});
+
+test('首次连接文案与 180s 预算一致（S4）', async () => {
+  const zh = mountSettings(() => baseState({ phase: 'preparing', geodataReady: false }), 'zh');
+  try {
+    await zh.view.flush();
+    assert.match(textOf(zh.view.tree), /最长约 3 分钟/);
+    assert.doesNotMatch(textOf(zh.view.tree), /1～2 分钟/);
+  } finally { zh.restore(); }
+  const en = mountSettings(() => baseState({ phase: 'preparing', geodataReady: false }), 'en');
+  try {
+    await en.view.flush();
+    assert.match(textOf(en.view.tree), /up to about 3 minutes/);
+    assert.doesNotMatch(textOf(en.view.tree), /1–2 minutes/);
+  } finally { en.restore(); }
+});
+
+test('重试成功后 loadingError 必须清空，不能残留在组件状态（ISSUE-09.4）', async () => {
+  const harness = mountSettings((_body, count) => {
+    if (count === 1) throw new Error('backend not ready');
+    return baseState();
+  });
+  try {
+    await harness.view.flush();
+    assert.ok(harness.view.states.includes('backend not ready'), '前提：首次失败把原因记进了 loadingError 槽位');
+    const retry = findByText(harness.view.tree, '重试');
+    assert.ok(retry !== null, '首次失败必须给重试按钮');
+    retry.props.onClick();
+    await harness.view.flush(100);
+    assert.match(textOf(harness.view.tree), /未连接/, '重试成功后渲染正常页面');
+    assert.equal(
+      harness.view.states.includes('backend not ready'),
+      false,
+      '重试成功后 loadingError 必须清空（ISSUE-09.4）：旧错误不能残留在组件状态里',
+    );
+  } finally { harness.restore(); }
 });
