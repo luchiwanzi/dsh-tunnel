@@ -530,7 +530,9 @@ export function apply(ctx, config = {}) {
   );
 
   ctx.effect(
-    () => () => shutdown(),
+    // 宿主可能在新实例 apply 之后才调用旧实例的 disposer：实例代号必须在
+    // 注册时固化，不能等 disposer 执行时再读 stateEpoch（F4）。
+    () => () => shutdown(instanceEpoch),
     'tunnel: runtime lifecycle',
   );
 }
@@ -790,9 +792,14 @@ async function restoreStateFile(previous) {
  */
 async function writeStateFile(body, expectedEpoch) {
   if (typeof expectedEpoch !== 'number') throw new Error('state.json 写盘缺少实例代号');
+  if (expectedEpoch !== stateEpoch) throw staleStateWriteError();
   if (runtime.disposed === true) throw cancelledError('插件已卸载');
   await mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
+  if (expectedEpoch !== stateEpoch) throw staleStateWriteError();
+  if (runtime.disposed === true) throw cancelledError('插件已卸载');
   await chmod(DATA_DIR, 0o700).catch(() => {});
+  if (expectedEpoch !== stateEpoch) throw staleStateWriteError();
+  if (runtime.disposed === true) throw cancelledError('插件已卸载');
   const temporary = `${STATE_PATH}.${randomBytes(4).toString('hex')}.tmp`;
   try {
     await writeFile(temporary, body, { mode: 0o600 });
@@ -825,7 +832,12 @@ async function writeStateFile(body, expectedEpoch) {
         throw cancelledError('插件已卸载');
       }
       await chmod(STATE_PATH, 0o600).catch(() => {});
-      // chmod 也允许出事件循环：期间卸载成功时，刚 rename 的盘面同样要撤销。
+      // chmod 也允许出事件循环：期间可能重载或卸载。apply() 会把 disposed
+      // 复位，所以必须同时复查实例代号，否则会被判成“已作废但仍留在磁盘”。
+      if (expectedEpoch !== stateEpoch) {
+        await restoreStateFile(previous);
+        throw staleStateWriteError();
+      }
       if (runtime.disposed === true) {
         await restoreStateFile(previous);
         throw cancelledError('插件已卸载');
@@ -934,16 +946,18 @@ function enqueueProxyTask(task) {
 }
 
 /**
- * 只有仍持有归属令牌的 dispose 才允许恢复环境变量。
- * ownerToken 为 null 表示测试/旧式遗留的可清理句柄（C7 注入），仍照常执行。
+ * 执行一次代理清理；ownerToken 仍是当前 owner 时先摘除归属，但不因归属
+ * 不匹配而跳过释放。ownerToken 为 null 表示测试/旧式遗留的可清理句柄
+ * （C7 注入）。清理后的 env 重放交给 disposeProxyWithinTimeout 统一处理。
  */
 function disposeProxyLease(dispose, ownerToken = null) {
   return enqueueProxyTask(async () => {
-    if (ownerToken !== null) {
-      // 归属已被别的 install/dispose 接管：旧 dispose 不能再动 env。
-      if (proxyOwner !== ownerToken) return false;
+    if (ownerToken !== null && proxyOwner === ownerToken) {
       proxyOwner = null;
     }
+    // 归属已被别的 install 接管时也必须释放旧句柄：跳过会让旧代理永久泄漏，
+    // 并把新连接断开时的基线带成旧端口。这里只清自己的 owner，不抢当前 owner；
+    // dispose 完成/超时/迟到后由下方统一按当前归属重放 env（F1）。
     return disposeProxyWithinTimeout(dispose, ownerToken);
   });
 }
@@ -963,9 +977,13 @@ function restoreProxyEnvironment(snapshot) {
   }
 }
 
-/** 旧 dispose 迟到完成时恢复“当前仍然有效”的 env，不把新连接的代理地址改回去。 */
+/**
+ * 一次 dispose 结束（正常/超时/迟到）后恢复“当前仍然有效”的 env。
+ * 只有仍属于当前实例的 proxyOwner 才能作为重放目标：热重载后旧 epoch 的
+ * token 已经失效，即使它还挂在 proxyOwner 上也不能把旧端口重放回来（F1）。
+ */
 function restoreProxyEnvironmentAfterLateDispose(ownerToken) {
-  if (proxyOwner !== null && proxyOwner !== ownerToken) {
+  if (proxyOwner !== null && proxyOwner !== ownerToken && proxyOwner.epoch === stateEpoch) {
     restoreProxyEnvironment(proxyOwner.proxyEnv?.after);
     return;
   }
@@ -975,7 +993,8 @@ function restoreProxyEnvironmentAfterLateDispose(ownerToken) {
 /**
  * 等一次宿主 dispose 最多 PROXY_DISPOSE_TIMEOUT_MS，无论最终结果如何都让调用方继续。
  * 超时只代表“不再等”，不代表宿主已经恢复干净：先做 env 兜底，迟到完成时再按
- * 当前归属恢复。调用前已校验归属，所以这里不会把 owner 写回。
+ * 当前归属恢复。正常完成也要重放：宿主恢复的是它 install 时的 prev，可能
+ * 正好是已被接管/已失效的旧端口。调用前已校验归属，所以这里不会把 owner 写回。
  */
 async function disposeProxyWithinTimeout(dispose, ownerToken = null) {
   let timedOut = false;
@@ -989,8 +1008,8 @@ async function disposeProxyWithinTimeout(dispose, ownerToken = null) {
   } finally {
     if (timer !== null) clearTimeout(timer);
   }
-  if (!timedOut) return true;
   restoreProxyEnvironmentAfterLateDispose(ownerToken);
+  if (!timedOut) return true;
   attempt.then(
     () => restoreProxyEnvironmentAfterLateDispose(ownerToken),
     () => restoreProxyEnvironmentAfterLateDispose(ownerToken),
@@ -2675,6 +2694,9 @@ async function installProxy(port, token) {
         return value === undefined ? undefined : { value };
       },
     };
+    // 上一轮 cleanup 还没轮到（F1 的跨实例窗口）时，当前 env 仍是旧端口；
+    // 新连接要继承真正的“连接前基线”，否则它断开时宿主只恢复旧端口。
+    const previousOwner = proxyOwner !== null && proxyOwner !== token ? proxyOwner : null;
     const envBeforeInstall = snapshotProxyEnvironment();
     const dispose = await module.installProxyFromEnvironment(env, (message) => {
       const logger = hostContext?.logger;
@@ -2682,8 +2704,12 @@ async function installProxy(port, token) {
     });
     const envAfterInstall = snapshotProxyEnvironment();
     if (token !== null && typeof token === 'object') {
-      // 超时或宿主迟到恢复时用这份快照把 env 拉回当前实例应有的值（不保存凭据）。
-      token.proxyEnv = { before: envBeforeInstall, after: envAfterInstall };
+      // 超时/迟到/正常完成时都按这份快照把 env 拉回当前实例应有的值（不保存凭据）。
+      const baseline = previousOwner?.proxyEnv?.before;
+      token.proxyEnv = {
+        before: baseline !== null && typeof baseline === 'object' ? baseline : envBeforeInstall,
+        after: envAfterInstall,
+      };
     }
     if (runtime.disposed === true) {
       // shutdown 落在宿主 install 的 await 期间：还没写回 runtime 的代理句柄必须在这里
@@ -2745,9 +2771,12 @@ async function loadHttpProxy() {
   return httpProxyPromise;
 }
 
-async function shutdown() {
+async function shutdown(ownerEpoch = stateEpoch) {
+  // 旧实例迟到的 disposer 不能卸载已经接替它的新实例（F4）：ownerEpoch 在
+  // ctx.effect 注册时固化，不随 apply 重置。无参调用明确作用于当前实例。
+  if (ownerEpoch !== stateEpoch) return;
   if (shutdownPromise !== undefined) return shutdownPromise;
-  const epoch = stateEpoch;
+  const epoch = ownerEpoch;
   shutdownPromise = (async () => {
     runtime.disposed = true;
     if (autoConnectTimer !== null) {

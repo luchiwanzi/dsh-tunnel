@@ -69,6 +69,14 @@ export async function boot({
   stateWriteDelays = null,
   // 延迟 state.json 的 rename（Q3 检查已通过之后），用于命中写盘后复查（A7）。
   stateRenameDelayMs = 0,
+  // 按 rename 序号（0 起）分别延迟 state.json 的提交。
+  stateRenameDelays = null,
+  // 按 rename 序号注入失败：{ index, code, count }（count 覆盖含重试在内的连续次数）。
+  stateRenameFailures = null,
+  // 延迟 state.json 自身的 chmod（rename 之后、写盘返回之前）。
+  stateChmodDelayMs = 0,
+  // 按 chmod 序号（0 起）分别延迟 state.json 的 chmod。
+  stateChmodDelays = null,
   // 入口预置一个可控延迟的遗留 proxyDispose，用于覆盖 teardown 后复查（C7）。
   leftoverProxyDisposeDelayMs = 0,
   // 宿主 Connection API：legacy（requestRejection）或 dsh3（admit + Peer）。
@@ -110,6 +118,10 @@ export async function boot({
       stateWriteDelayMs,
       stateWriteDelays,
       stateRenameDelayMs,
+      stateRenameDelays,
+      stateRenameFailures,
+      stateChmodDelayMs,
+      stateChmodDelays,
       leftoverProxyDisposeDelayMs,
       connectionApi,
       connectionPeerKind,
@@ -174,8 +186,13 @@ export async function boot({
   const coreStats = () => send({ type: 'coreStats' });
   /** 只读运行时探针：断言没有旧流程把 proxyDispose/coreHandle 写回新实例。 */
   const runtimeProbe = () => send({ type: 'runtimeProbe' });
-  /** 模拟宿主卸载：调用 ctx.effect 收集到的 disposers（含 shutdown）。 */
-  const shutdown = (timeoutMs = 40000) => send({ type: 'shutdown' }, timeoutMs);
+  /**
+   * 模拟宿主卸载：调用 ctx.effect 收集到的 disposers（含 shutdown）。
+   * 传入 instance（0 起的 apply 次数）时只调用该实例的 disposers，
+   * 用于模拟旧实例 disposer 晚于新实例 apply 才到达（F4）。
+   */
+  const shutdown = (timeoutMs = 40000, instance = null) =>
+    send({ type: 'shutdown', ...(instance === null ? {} : { instance }) }, timeoutMs);
   const disk = async () => JSON.parse(await readFile(stateFile, 'utf8'));
   const wait = (ms) => send({ type: 'sleep', ms }, ms + 10000);
   // 每轮测试都会 mkdtemp（带两份 1.1MB 占位数据），不清理会留下几十 MB/轮。

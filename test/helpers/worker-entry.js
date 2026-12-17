@@ -78,15 +78,68 @@ if (Number(workerData.stateWriteDelayMs) > 0 || stateWriteDelays !== null) {
     return realWriteFile(target, data, options);
   };
 }
-// 测试注入点：在 rename 真正执行前延迟 state.json 的改名。Q3 检查发生在这之前，
-// 所以重载落在延迟里时写盘会越过 Q3，必须由写盘返回后的 A7 复查拦住。
-if (Number(workerData.stateRenameDelayMs) > 0) {
+// 测试注入点：在 rename 真正执行前延迟 / 按序号注入失败 state.json 的改名。
+// Q3 检查发生在这之前，所以重载落在延迟里时写盘会越过 Q3，必须由写盘返回后的
+// A7 复查拦住。stateRenameDelays / stateRenameFailures 按 state.json 的 rename
+// 调用序号（0 起）区分每一次提交，用来构造「先成功写入开关、后失败写入订阅」
+// 的并发时序（rename 序号与 renameWithRetry 的重试尝试共用计数）。
+const stateRenameDelays = Array.isArray(workerData.stateRenameDelays)
+  ? workerData.stateRenameDelays.map((ms) => Number(ms) || 0)
+  : null;
+const stateRenameFailures = Array.isArray(workerData.stateRenameFailures)
+  ? workerData.stateRenameFailures
+    .filter((item) => item !== null && typeof item === 'object'
+      && Number.isInteger(item.index) && item.index >= 0
+      && typeof item.code === 'string' && item.code !== '')
+    .map((item) => ({
+      index: item.index,
+      code: item.code,
+      count: Number.isInteger(item.count) && item.count > 0 ? item.count : 1,
+    }))
+  : [];
+if (Number(workerData.stateRenameDelayMs) > 0 || stateRenameDelays !== null || stateRenameFailures.length > 0) {
   const realRename = fsPromises.rename.bind(fsPromises);
+  let stateRenameCount = 0;
   fsPromises.rename = async (from, to) => {
     if (String(to).endsWith('state.json')) {
-      await new Promise((resolve) => setTimeout(resolve, Number(workerData.stateRenameDelayMs)));
+      const index = stateRenameCount;
+      stateRenameCount += 1;
+      globalThis.__tunnelStateRenames = stateRenameCount;
+      const failure = stateRenameFailures.find((item) => index >= item.index && index < item.index + item.count);
+      if (failure !== undefined) {
+        const error = new Error(`injected rename failure ${failure.code} on state.json rename #${index + 1}`);
+        error.code = failure.code;
+        throw error;
+      }
+      const delay = stateRenameDelays !== null
+        ? (stateRenameDelays[index] ?? 0)
+        : Number(workerData.stateRenameDelayMs);
+      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     }
     return realRename(from, to);
+  };
+}
+// 测试注入点：延迟 state.json 的 chmod（rename 之后、unload/reload 复查之前）。
+// 只在 target 是 state.json 本身时生效；.tmp/.restore 临时文件不延迟。必须在这里
+// 直接改 fs.promises.chmod 的导出面：插件在 worker 动态 import 之后才取
+// node:fs/promises 的命名导入，能拿到被替换后的函数（本文件不能提前命名导入）。
+const stateChmodDelays = Array.isArray(workerData.stateChmodDelays)
+  ? workerData.stateChmodDelays.map((ms) => Number(ms) || 0)
+  : null;
+if (Number(workerData.stateChmodDelayMs) > 0 || stateChmodDelays !== null) {
+  const realChmod = fsPromises.chmod.bind(fsPromises);
+  let stateChmodCount = 0;
+  fsPromises.chmod = async (target, mode) => {
+    if (String(target).endsWith('state.json')) {
+      const index = stateChmodCount;
+      stateChmodCount += 1;
+      globalThis.__tunnelStateChmods = stateChmodCount;
+      const delay = stateChmodDelays !== null
+        ? (stateChmodDelays[index] ?? 0)
+        : Number(workerData.stateChmodDelayMs);
+      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+    return realChmod(target, mode);
   };
 }
 
@@ -120,19 +173,23 @@ if (fakeCore) {
     'export async function installProxyFromEnvironment(env, log) {',
     '  globalThis.__tunnelProxyInstalls = (globalThis.__tunnelProxyInstalls || 0) + 1;',
     ...(proxyInstallDelayMs > 0 ? [`  await new Promise((resolve) => setTimeout(resolve, ${proxyInstallDelayMs}));`] : []),
-    '  const prev = { http: process.env.http_proxy, https: process.env.https_proxy, no: process.env.no_proxy };',
+    '  const envKeys = ["http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"];',
+    '  const prev = {}; for (const k of envKeys) prev[k] = process.env[k];',
     '  const got = (name) => { const v = env.get(name); return v === undefined ? undefined : v.value; };',
     '  const set = (key, value) => { if (value === undefined) delete process.env[key]; else process.env[key] = value; };',
+    // 真实宿主可能同时写大小写两组代理变量：桩也两组都写、两组都恢复，
+    // 这样只处理小写键的实现无法在用例里蒙混过关。
     '  set("http_proxy", got("http_proxy"));',
+    '  set("HTTP_PROXY", got("http_proxy"));',
     '  set("https_proxy", got("https_proxy"));',
+    '  set("HTTPS_PROXY", got("https_proxy"));',
     '  set("no_proxy", got("no_proxy"));',
+    '  set("NO_PROXY", got("no_proxy"));',
     '  globalThis.__tunnelProxyTarget = got("http_proxy") || null;',
     '  return async function dispose() {',
     '    globalThis.__tunnelProxyDisposes = (globalThis.__tunnelProxyDisposes || 0) + 1;',
     ...(proxyDisposeDelayMs > 0 ? [`    await new Promise((resolve) => setTimeout(resolve, ${proxyDisposeDelayMs}));`] : []),
-    '    set("http_proxy", prev.http);',
-    '    set("https_proxy", prev.https);',
-    '    set("no_proxy", prev.no);',
+    '    for (const k of envKeys) set(k, prev[k]);',
     '    globalThis.__tunnelProxyDisposeCompletions = (globalThis.__tunnelProxyDisposeCompletions || 0) + 1;',
     '  };',
     '}',
@@ -370,13 +427,17 @@ function fakeCoreHandle(options = {}) {
   return handle;
 }
 
-const effectDisposers = [];
+// 宿主为每次 apply() 建立独立的 effect scope：旧实例的 disposer 与新实例的
+// disposer 必须分开记录，测试才能只调用旧实例的 disposer 来复现「迟到的旧
+// 卸载」竞态（F4），而不是把所有实例的 disposer 混在一起调用。
+const effectDisposersByInstance = [];
+let currentEffectDisposers = null;
 const ctx = {
   logger: { info: () => {}, warn: () => {}, error: () => {} },
   effect(fn) {
     const d = fn();
     const dispose = () => { if (typeof d === 'function') return d(); };
-    effectDisposers.push(dispose);
+    if (currentEffectDisposers !== null) currentEffectDisposers.push(dispose);
     return dispose;
   },
   webServer: { register({ handler }) { apiHandler = handler; return () => {}; } },
@@ -397,18 +458,26 @@ const mod = await import(pathToFileURL(path.resolve(workerData.entry)).href);
 // 宿主热重载时会在这个模块实例上再跑一遍 apply()：模块级 state/runtime 被重置，
 // loadState 重新从磁盘读。测试需要一个能重现那一刻的入口（见 reapply）。
 function activate() {
-  if (fakeCore) {
-    // 自定义内核路径只要「文件存在」即可（ensureCore 对自定义路径跳过 pin）。
-    const corePath = path.join(workerData.dir, 'fake-core.bin');
-    writeFileSync(corePath, '');
-    if (Number(workerData.coreDownloadHangMs) > 0) {
-      mod.apply(ctx, {});
+  const instanceDisposers = [];
+  effectDisposersByInstance.push(instanceDisposers);
+  const previousDisposers = currentEffectDisposers;
+  currentEffectDisposers = instanceDisposers;
+  try {
+    if (fakeCore) {
+      // 自定义内核路径只要「文件存在」即可（ensureCore 对自定义路径跳过 pin）。
+      const corePath = path.join(workerData.dir, 'fake-core.bin');
+      writeFileSync(corePath, '');
+      if (Number(workerData.coreDownloadHangMs) > 0) {
+        mod.apply(ctx, {});
+        return;
+      }
+      mod.apply(ctx, { corePath });
       return;
     }
-    mod.apply(ctx, { corePath });
-    return;
+    mod.apply(ctx, { corePath: 'C:/nonexistent/mihomo.exe' });
+  } finally {
+    currentEffectDisposers = previousDisposers;
   }
-  mod.apply(ctx, { corePath: 'C:/nonexistent/mihomo.exe' });
 }
 activate();
 if (Number(workerData.leftoverProxyDisposeDelayMs) > 0) {
@@ -530,22 +599,36 @@ parentPort.on('message', async (msg) => {
         proxyDisposeCompletions: globalThis.__tunnelProxyDisposeCompletions || 0,
         httpProxy: process.env.http_proxy ?? null,
         httpsProxy: process.env.https_proxy ?? null,
+        noProxy: process.env.no_proxy ?? null,
+        httpProxyUpper: process.env.HTTP_PROXY ?? null,
+        httpsProxyUpper: process.env.HTTPS_PROXY ?? null,
+        noProxyUpper: process.env.NO_PROXY ?? null,
         proxyTarget: globalThis.__tunnelProxyTarget ?? null,
         allocateStarts: globalThis.__tunnelAllocateStarts || 0,
         coreDownloadStarts: globalThis.__tunnelCoreDownloadStarts || 0,
         coreDownloadAborts: globalThis.__tunnelCoreDownloadAborts || 0,
         fetchCalls: globalThis.__tunnelFetchCalls || 0,
+        stateRenames: globalThis.__tunnelStateRenames || 0,
+        stateChmods: globalThis.__tunnelStateChmods || 0,
+        applyInstances: effectDisposersByInstance.length,
       },
     });
     return;
   }
   if (msg.type === 'shutdown') {
     try {
-      const results = effectDisposers.map((fn) => {
+      // 默认沿用旧行为：调用所有实例的 disposer（等价于宿主整体卸载）。
+      // 指定 instance 时只调用那一次 apply() 注册的 disposer，用来构造
+      // 「新实例已 apply，旧实例的 disposer 才迟到」的顺序（F4）。
+      const instances = Number.isInteger(msg.instance)
+        ? [msg.instance]
+        : effectDisposersByInstance.map((_list, index) => index);
+      const disposers = instances.flatMap((index) => effectDisposersByInstance[index] ?? []);
+      const results = disposers.map((fn) => {
         try { return fn(); } catch { return undefined; }
       });
       await Promise.all(results.map((value) => Promise.resolve(value).catch(() => {})));
-      parentPort.postMessage({ id: msg.id, result: { ok: true, disposers: effectDisposers.length } });
+      parentPort.postMessage({ id: msg.id, result: { ok: true, disposers: disposers.length, instances } });
     } catch (error) {
       parentPort.postMessage({ id: msg.id, error: failure(error) });
     }
