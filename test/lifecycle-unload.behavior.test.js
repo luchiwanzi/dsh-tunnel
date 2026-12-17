@@ -233,7 +233,7 @@ test('卸载落在 in-flight setIpv6 写盘：盘面保持旧值并返回取消�
   } finally { t.kill(); }
 });
 
-test('旧连接 cleanup 晚于新 install：旧 dispose 不得清掉新连接 env（U7）', async () => {
+test('旧连接 cleanup 晚于新 install：旧 dispose 不得清掉新连接 env（U7/F1）', async () => {
   const t = await boot({
     fakeCore: true,
     proxyInstallDelayMs: 100,
@@ -241,6 +241,7 @@ test('旧连接 cleanup 晚于新 install：旧 dispose 不得清掉新连接 en
     egress: 'ok',
   });
   try {
+    const before = await t.runtimeProbe();
     const oldConnect = t.call({ action: 'connect' }, 8_000);
     let oldSettled = false;
     const oldResult = oldConnect.then((result) => {
@@ -269,8 +270,87 @@ test('旧连接 cleanup 晚于新 install：旧 dispose 不得清掉新连接 en
 
     const state = await t.state();
     assert.equal(state.connected, true);
-    const probe = await t.runtimeProbe();
-    assert.equal(probe.httpProxy, `http://127.0.0.1:${state.port}`, '旧 dispose 不得把新连接 env 恢复回旧值');
-    assert.equal(probe.httpsProxy, `http://127.0.0.1:${state.port}`);
+    const expectedEnv = `http://127.0.0.1:${state.port}`;
+    let probe = await t.runtimeProbe();
+    assert.equal(probe.httpProxy, expectedEnv, '旧 dispose 不得把新连接 env 恢复回旧值');
+    assert.equal(probe.httpsProxy, expectedEnv);
+    assert.equal(probe.httpProxyUpper, expectedEnv, '真实宿主可能同时改写大写 HTTP_PROXY，必须一并核对');
+    assert.equal(probe.httpsProxyUpper, expectedEnv, '真实宿主可能同时改写大写 HTTPS_PROXY，必须一并核对');
+    assert.ok(probe.proxyDisposes >= 1, '旧 cleanup 的代理 dispose 必须真正执行，不能因归属不匹配被跳过（F1）');
+    assert.ok(probe.proxyDisposeCompletions >= 1, '旧代理 dispose 必须完成');
+
+    // F1 漏检点延伸：重连后必须再断开，验证 env 回到连接前值而不是旧端口。
+    const disconnected = await t.call({ action: 'disconnect' }, 6_000);
+    assert.equal(disconnected.ok, true, JSON.stringify(disconnected));
+    const afterDisconnect = await t.state();
+    assert.equal(afterDisconnect.connected, false);
+    assert.equal(afterDisconnect.phase, 'idle');
+    probe = await t.runtimeProbe();
+    assert.equal(probe.httpProxy, before.httpProxy, '断开后 http_proxy 必须回到连接前值，不能指向已关闭的旧端口');
+    assert.equal(probe.httpsProxy, before.httpsProxy, '断开后 https_proxy 必须回到连接前值');
+    assert.equal(probe.httpProxyUpper, before.httpProxyUpper, '断开后 HTTP_PROXY 必须回到连接前值');
+    assert.equal(probe.httpsProxyUpper, before.httpsProxyUpper, '断开后 HTTPS_PROXY 必须回到连接前值');
+    assert.equal(existsSync(path.join(t.dir, 'config.yaml')), false, '断开后 config.yaml 必须删除');
+  } finally { t.kill(); }
+});
+
+test('F4 迟到的旧实例 disposer 不能 teardown 新实例', async () => {
+  const t = await boot({ fakeCore: true, egress: 'ok' });
+  try {
+    const first = await t.call({ action: 'connect' });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal((await t.runtimeProbe()).disposed, false);
+
+    // 宿主热重载：同一模块上 apply 新实例；旧实例的 effect scope 尚未回收。
+    await t.reapply();
+    await t.wait(100);
+    let probe = await t.runtimeProbe();
+    assert.equal(probe.applyInstances, 2);
+    assert.equal(probe.disposed, false);
+    assert.equal((await t.state()).connected, false, '新实例从 idle 开始');
+
+    // 旧实例的 disposer 迟到：只调用第 0 次 apply 收集到的 disposers。
+    const late = await t.shutdown(3_000, 0);
+    assert.equal(late.ok, true, JSON.stringify(late));
+    await t.wait(100);
+    probe = await t.runtimeProbe();
+    assert.equal(probe.disposed, false, '迟到的旧 disposer 不能把新实例标记为已卸载');
+    const alive = await t.call({ action: 'state' }, 3_000);
+    assert.equal(alive.ok, true, '新实例的 state 请求必须继续可用');
+    assert.equal(alive.state.connected, false);
+    assert.equal(alive.state.phase, 'idle');
+    const connectAgain = await t.call({ action: 'connect' }, 5_000);
+    assert.equal(connectAgain.ok, true, JSON.stringify(connectAgain));
+
+    // 新实例自己的 disposer 仍必须能正常卸载（不能把正常卸载也挡掉）。
+    const current = await t.shutdown(3_000, 1);
+    assert.equal(current.ok, true, JSON.stringify(current));
+    probe = await t.runtimeProbe();
+    assert.equal(probe.disposed, true);
+    assert.equal(probe.connected, false);
+    assert.equal(probe.phase, 'idle');
+    const rejected = await t.call({ action: 'state' }, 3_000);
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.error?.code, 'tunnel-cancelled');
+  } finally { t.kill(); }
+});
+
+test('F4 宿主先回收旧实例再 apply：新实例仍能正常卸载与使用', async () => {
+  const t = await boot({ fakeCore: true, egress: 'ok' });
+  try {
+    const first = await t.call({ action: 'connect' });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    const oldShutdown = await t.shutdown(3_000, 0);
+    assert.equal(oldShutdown.ok, true, JSON.stringify(oldShutdown));
+    assert.equal((await t.runtimeProbe()).disposed, true);
+
+    await t.reapply();
+    await t.wait(100);
+    assert.equal((await t.runtimeProbe()).disposed, false);
+    const connected = await t.call({ action: 'connect' }, 5_000);
+    assert.equal(connected.ok, true, JSON.stringify(connected));
+    const current = await t.shutdown(3_000, 1);
+    assert.equal(current.ok, true, JSON.stringify(current));
+    assert.equal((await t.runtimeProbe()).disposed, true);
   } finally { t.kill(); }
 });
