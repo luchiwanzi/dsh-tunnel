@@ -206,12 +206,14 @@ Runtime data lives in `~/.dsh/tunnel/` under your user directory (override with 
 | Relative path | Purpose |
 |---|---|
 | `~/.dsh/tunnel/state.json` | Subscription URL, parsed nodes, selected node, quota info and the auto-connect switch. |
-| `~/.dsh/tunnel/config.yaml` | The mihomo config generated on connect. |
+| `~/.dsh/tunnel/config.yaml` | The mihomo config generated on connect; removed on unload, reload, clearing the subscription, disconnect, and failed connects. |
 | `~/.dsh/tunnel/GeoSite.dat` | Domestic domain routing database. Downloaded and SHA256-verified on first connect; read from `DSH_TUNNEL_GEODATA_DIR` when set. |
 | `~/.dsh/tunnel/GeoIP.dat` | IP geolocation database. Same as above. |
 | `~/.dsh/tunnel/mihomo` | Fallback core downloaded when the packaged core is unavailable. |
 
 On Linux/macOS, `state.json` and `config.yaml` are `0600` and the data directory is `0700`; Windows has no Unix permission bits, so security relies on the user-directory ACL (readable/writable by you alone by default). Removing a subscription deletes the saved subscription state.
+
+**Treat `DSH_TUNNEL_DATA_DIR` (and the default `~/.dsh/tunnel/`) as a directory owned exclusively by this plugin.** On startup/reload, clearing or removing the subscription, disconnecting, or a failed connect, the fixed file `config.yaml` in that directory is deleted — including a same-named file you placed there manually — because it may contain node credentials or an old API secret. Cleanup is limited to that fixed file: it does not recurse or use wildcards, and leaves `state.json`, GeoSite/GeoIP and core files alone. Do not point `DSH_TUNNEL_DATA_DIR` at a shared directory or another application's data directory; you do not need to place `config.yaml` there manually — the plugin generates it.
 
 When upgrading from 1.1.4 or earlier, the old `.data/state.json` is copied to the new directory on first start (the original is kept; you may delete it manually).
 
@@ -229,6 +231,8 @@ When upgrading from 1.1.4 or earlier, the old `.data/state.json` is copied to th
 ## Core and platforms
 
 The plugin uses [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) version `1.19.33` via [`@pkgship/mihomo`](https://www.npmjs.com/package/@pkgship/mihomo). The core is distributed as per-platform npm packages, and `@pkgship/mihomo` automatically selects the matching optional dependency at install time:
+
+The plugin runs inside a DSH host and does not declare its own Node version range; the host DSH's `engines` requirement applies (for example, DSH 0.3.0-rc.3 requires Node.js `^24.22.3 || >=26.13.1`). The connection path uses `AbortSignal.any` and `AbortSignal.timeout`; bypassing DSH's support matrix and loading on an old Node without `AbortSignal.any` (for example before 18.17, or 20.0–20.2) makes connect fail with `AbortSignal.any is not a function`. Use a Node version supported by DSH.
 
 | Platform | Core package |
 |---|---|

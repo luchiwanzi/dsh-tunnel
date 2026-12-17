@@ -5,7 +5,7 @@
 // 测试不依赖真实运行平台。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile, mkdtemp, rm } from 'node:fs/promises';
+import { writeFile, mkdtemp, rm, readdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -364,4 +364,101 @@ test('buildConfig：ipv6 参数归一化为布尔', async () => {
   const { buildConfig } = await import('../lib/mihomo.js');
   const { text } = buildConfig([], { mixedPort: 1, apiPort: 2, secret: 's', cnDirect: false, ipv6: 'yes' });
   assert.match(text, /^ipv6: false$/m);
+});
+
+test('downloadGeodata：成功落盘只留下正式文件并移除 abort 监听', async () => {
+  const { downloadGeodata } = await import('../lib/mihomo.js');
+  const dir = await mkdtemp(path.join(tmpdir(), 'mihomo-geodata-ok-'));
+  const target = path.join(dir, 'GeoSite.dat');
+  const fixture = Buffer.from('small geodata success fixture');
+  const sha = createHash('sha256').update(fixture).digest('hex');
+  const ac = new AbortController();
+  let added = 0;
+  let removed = 0;
+  const signal = {
+    get aborted() { return ac.signal.aborted; },
+    addEventListener(...args) { added += 1; return ac.signal.addEventListener(...args); },
+    removeEventListener(...args) { removed += 1; return ac.signal.removeEventListener(...args); },
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(fixture, {
+    status: 200,
+    headers: { 'content-length': String(fixture.length) },
+  });
+  try {
+    const ok = await downloadGeodata('GeoSite.dat', 'https://geodata.invalid/geosite.dat', Date.now() + 10_000, signal, () => {}, {
+      target,
+      minBytes: fixture.length,
+      sha256: sha,
+    });
+    assert.equal(ok, true);
+    assert.deepEqual(await readFile(target), fixture);
+    assert.deepEqual(await readdir(dir), ['GeoSite.dat']);
+    assert.equal(added, 1);
+    assert.equal(removed, 1, '正常结束后必须移除 abort 监听器');
+  } finally {
+    globalThis.fetch = originalFetch;
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('downloadGeodata：写盘后取消必须删除本次 .download 临时文件且保留旧正式文件（U12/U6）', async () => {
+  const { downloadGeodata } = await import('../lib/mihomo.js');
+  const dir = await mkdtemp(path.join(tmpdir(), 'mihomo-geodata-cancel-'));
+  const target = path.join(dir, 'GeoSite.dat');
+  const fixture = Buffer.from('small geodata cancellation fixture');
+  const sha = createHash('sha256').update(fixture).digest('hex');
+  const ac = new AbortController();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(fixture, {
+    status: 200,
+    headers: { 'content-length': String(fixture.length) },
+  });
+  try {
+    await writeFile(target, 'previous pinned file');
+    let sawTemporary = false;
+    const ok = await downloadGeodata('GeoSite.dat', 'https://geodata.invalid/geosite.dat', Date.now() + 10_000, ac.signal, () => {}, {
+      target,
+      minBytes: fixture.length,
+      sha256: sha,
+      afterWrite: async () => {
+        sawTemporary = (await readdir(dir)).some((name) => name.endsWith('.download'));
+        ac.abort();
+      },
+    });
+    assert.equal(sawTemporary, true, '取消必须发生在临时文件已写入之后');
+    assert.equal(ok, false, '取消后本次下载必须失败');
+    assert.deepEqual(await readdir(dir), ['GeoSite.dat'], '不能遗留 .download 临时文件');
+    assert.equal(await readFile(target, 'utf8'), 'previous pinned file', '取消不能覆盖已有正式文件');
+  } finally {
+    globalThis.fetch = originalFetch;
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('downloadGeodata：rename 失败必须清理临时文件且不改动目标', async () => {
+  const { downloadGeodata } = await import('../lib/mihomo.js');
+  const dir = await mkdtemp(path.join(tmpdir(), 'mihomo-geodata-rename-'));
+  const target = path.join(dir, 'GeoSite.dat');
+  const fixture = Buffer.from('small geodata rename-failure fixture');
+  const sha = createHash('sha256').update(fixture).digest('hex');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(fixture, {
+    status: 200,
+    headers: { 'content-length': String(fixture.length) },
+  });
+  try {
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(target);
+    const ok = await downloadGeodata('GeoSite.dat', 'https://geodata.invalid/geosite.dat', Date.now() + 10_000, undefined, () => {}, {
+      target,
+      minBytes: fixture.length,
+      sha256: sha,
+    });
+    assert.equal(ok, false);
+    assert.deepEqual(await readdir(dir), ['GeoSite.dat'], 'rename 失败不能遗留临时文件');
+  } finally {
+    globalThis.fetch = originalFetch;
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
 });

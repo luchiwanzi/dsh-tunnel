@@ -133,6 +133,7 @@ if (fakeCore) {
     '    set("http_proxy", prev.http);',
     '    set("https_proxy", prev.https);',
     '    set("no_proxy", prev.no);',
+    '    globalThis.__tunnelProxyDisposeCompletions = (globalThis.__tunnelProxyDisposeCompletions || 0) + 1;',
     '  };',
     '}',
   ].join('\n');
@@ -169,6 +170,7 @@ function withAbort(promise, signal) {
 }
 globalThis.fetch = (input, init) => {
   const url = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : String(input));
+  globalThis.__tunnelFetchCalls = (globalThis.__tunnelFetchCalls || 0) + 1;
   const coreDownloadHangMs = Number(workerData.coreDownloadHangMs) || 0;
   if (coreDownloadHangMs > 0 && url.includes('/mihomo/releases/download/')) {
     globalThis.__tunnelCoreDownloadStarts = (globalThis.__tunnelCoreDownloadStarts || 0) + 1;
@@ -357,14 +359,26 @@ function fakeCoreHandle(options = {}) {
         // 已关闭。
       }
     },
-    waitForExit() { coreStats.waits += 1; return Promise.resolve(); },
+    waitForExit() {
+      coreStats.waits += 1;
+      const wait = Number(workerData.coreWaitForExitMs) || 0;
+      return wait > 0
+        ? new Promise((resolve) => setTimeout(resolve, wait))
+        : Promise.resolve();
+    },
   };
   return handle;
 }
 
+const effectDisposers = [];
 const ctx = {
   logger: { info: () => {}, warn: () => {}, error: () => {} },
-  effect(fn) { const d = fn(); return () => { if (typeof d === 'function') d(); }; },
+  effect(fn) {
+    const d = fn();
+    const dispose = () => { if (typeof d === 'function') return d(); };
+    effectDisposers.push(dispose);
+    return dispose;
+  },
   webServer: { register({ handler }) { apiHandler = handler; return () => {}; } },
   tools: { register(tool) { toolDefinition = tool; return () => {}; } },
   connection: String(workerData.connectionApi).startsWith('dsh3')
@@ -507,16 +521,34 @@ parentPort.on('message', async (msg) => {
         hasProxyDispose: typeof runtime?.proxyDispose === 'function',
         hasCoreHandle: runtime?.coreHandle !== null && runtime?.coreHandle !== undefined,
         phase: runtime?.phase ?? null,
+        disposed: runtime?.disposed ?? null,
+        connected: runtime?.connected ?? null,
+        lastError: runtime?.lastError ?? null,
+        connectGeneration: runtime?.connectGeneration ?? null,
         proxyInstalls: globalThis.__tunnelProxyInstalls || 0,
         proxyDisposes: globalThis.__tunnelProxyDisposes || 0,
+        proxyDisposeCompletions: globalThis.__tunnelProxyDisposeCompletions || 0,
         httpProxy: process.env.http_proxy ?? null,
         httpsProxy: process.env.https_proxy ?? null,
         proxyTarget: globalThis.__tunnelProxyTarget ?? null,
         allocateStarts: globalThis.__tunnelAllocateStarts || 0,
         coreDownloadStarts: globalThis.__tunnelCoreDownloadStarts || 0,
         coreDownloadAborts: globalThis.__tunnelCoreDownloadAborts || 0,
+        fetchCalls: globalThis.__tunnelFetchCalls || 0,
       },
     });
+    return;
+  }
+  if (msg.type === 'shutdown') {
+    try {
+      const results = effectDisposers.map((fn) => {
+        try { return fn(); } catch { return undefined; }
+      });
+      await Promise.all(results.map((value) => Promise.resolve(value).catch(() => {})));
+      parentPort.postMessage({ id: msg.id, result: { ok: true, disposers: effectDisposers.length } });
+    } catch (error) {
+      parentPort.postMessage({ id: msg.id, error: failure(error) });
+    }
     return;
   }
   if (msg.type === 'sleep') {

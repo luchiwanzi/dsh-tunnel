@@ -41,6 +41,8 @@ export async function boot({
   nodeDelay = true,
   // 假内核 /version 的响应延迟：把连接停在 spawn 之后、waitForCore 期间（B3b）。
   coreApiDelayMs = 0,
+  // 假内核 handle.waitForExit() 的延迟：让旧连接的 stale cleanup 晚于新连接 install。
+  coreWaitForExitMs = 0,
   egressDelayMs = 0,
   // 配置自检（假的 mihomo -t）延迟多久：用来可控地占住 taskQueue，
   // 不再把行为测试押在真实网络对 8.8.8.8:9 的反应上。
@@ -95,6 +97,7 @@ export async function boot({
       egress,
       nodeDelay,
       coreApiDelayMs,
+      coreWaitForExitMs,
       egressDelayMs,
       slowCheckMs,
       checkFailure,
@@ -153,7 +156,7 @@ export async function boot({
     worker.postMessage({ id, ...msg });
   });
 
-  const call = (body) => send({ body });
+  const call = (body, timeoutMs = 40000) => send({ body }, timeoutMs);
   /** 走 tools.register 注册的智能体工具（tunnel_connection）。 */
   const tool = (args) => send({ tool: { args } });
   /** 同一 tick 内并发发出多个请求，用于制造真实的队列竞态。 */
@@ -171,6 +174,8 @@ export async function boot({
   const coreStats = () => send({ type: 'coreStats' });
   /** 只读运行时探针：断言没有旧流程把 proxyDispose/coreHandle 写回新实例。 */
   const runtimeProbe = () => send({ type: 'runtimeProbe' });
+  /** 模拟宿主卸载：调用 ctx.effect 收集到的 disposers（含 shutdown）。 */
+  const shutdown = (timeoutMs = 40000) => send({ type: 'shutdown' }, timeoutMs);
   const disk = async () => JSON.parse(await readFile(stateFile, 'utf8'));
   const wait = (ms) => send({ type: 'sleep', ms }, ms + 10000);
   // 每轮测试都会 mkdtemp（带两份 1.1MB 占位数据），不清理会留下几十 MB/轮。
@@ -181,5 +186,5 @@ export async function boot({
       .finally(() => { rm(dir, { recursive: true, force: true }).catch(() => {}); });
   };
 
-  return { call, callBatch, tool, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode, crashCore, coreStats, runtimeProbe };
+  return { call, callBatch, tool, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode, crashCore, coreStats, runtimeProbe, shutdown };
 }
