@@ -1,4 +1,4 @@
-// mihomo.js 内核二进制 pin 校验的单元测试。
+﻿// mihomo.js 内核二进制 pin 校验的单元测试。
 //
 // 覆盖 verifyCoreBinary 的关键路径：有 pin 命中/不命中、无 pin 跳过（不读文件）、
 // 读失败 fail-closed、错误信息含平台/路径/双 hash。platform/arch 可注入，
@@ -460,5 +460,65 @@ test('downloadGeodata：rename 失败必须清理临时文件且不改动目标'
   } finally {
     globalThis.fetch = originalFetch;
     await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('R-12：入口清理陈旧随机 .download/.tmp，保留正式文件、无关文件与活跃临时文件', async () => {
+  const { cleanupStaleTempFiles, __testTempFiles } = await import('../lib/mihomo.js');
+  const dir = await mkdtemp(path.join(tmpdir(), 'mihomo-stale-temp-'));
+  const stale = [
+    'mihomo.deadbeef.download',
+    'GeoSite.dat.12345678.download',
+    'GeoIP.dat.abcdef01.download',
+    'GeoSite.dat.0badc0de.tmp',
+    'GeoIP.dat.12345678.tmp',
+  ];
+  const active = path.join(dir, 'mihomo.cafebabe.download');
+  try {
+    for (const name of stale) await writeFile(path.join(dir, name), 'stale');
+    await writeFile(path.join(dir, 'GeoSite.dat'), 'official');
+    await writeFile(path.join(dir, 'mihomo'), 'core');
+    await writeFile(path.join(dir, 'unrelated.download'), 'keep');
+    await writeFile(active, 'active');
+    __testTempFiles.add(active);
+    await cleanupStaleTempFiles([dir]);
+    const left = await readdir(dir);
+    for (const name of stale) assert.equal(left.includes(name), false, `陈旧临时文件必须清理：${name}`);
+    assert.ok(left.includes('mihomo.cafebabe.download'), '正在写入的活跃临时文件不能被误删');
+    assert.ok(left.includes('GeoSite.dat'), '正式 geodata 不能被清理');
+    assert.ok(left.includes('mihomo'), '正式内核文件不能被清理');
+    assert.ok(left.includes('unrelated.download'), '无关文件不能被清理');
+    await assert.doesNotReject(() => cleanupStaleTempFiles([path.join(dir, 'does-not-exist')]));
+  } finally {
+    __testTempFiles.delete(active);
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('R-04：外部分支预取消不 digest/拷贝，且目标目录不出现新文件', async () => {
+  const { ensureGeodata } = await import('../lib/mihomo.js');
+  const { mkdir } = await import('node:fs/promises');
+  const root = await mkdtemp(path.join(tmpdir(), 'mihomo-external-preabort-'));
+  const external = path.join(root, 'external');
+  await mkdir(external);
+  await writeFile(path.join(external, 'GeoSite.dat'), Buffer.alloc(1_100_000, 1));
+  await writeFile(path.join(external, 'GeoIP.dat'), Buffer.alloc(1_100_000, 2));
+  const previous = process.env.DSH_TUNNEL_GEODATA_DIR;
+  process.env.DSH_TUNNEL_GEODATA_DIR = external;
+  try {
+    const { DATA_DIR } = await import('../lib/mihomo.js');
+    const before = (await readdir(DATA_DIR).catch(() => [])).sort();
+    const ac = new AbortController();
+    ac.abort();
+    const started = Date.now();
+    const missing = await ensureGeodata({ signal: ac.signal });
+    assert.ok(Array.isArray(missing));
+    assert.ok(Date.now() - started < 100, '预取消应立即返回，不能先做 digest/copy');
+    const after = (await readdir(DATA_DIR).catch(() => [])).sort();
+    assert.deepEqual(after, before, '预取消不能向 DATA_DIR 写入任何新文件');
+  } finally {
+    if (previous === undefined) delete process.env.DSH_TUNNEL_GEODATA_DIR;
+    else process.env.DSH_TUNNEL_GEODATA_DIR = previous;
+    await rm(root, { recursive: true, force: true }).catch(() => {});
   }
 });

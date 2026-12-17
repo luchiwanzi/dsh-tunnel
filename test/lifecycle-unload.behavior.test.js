@@ -354,3 +354,23 @@ test('F4 宿主先回收旧实例再 apply：新实例仍能正常卸载与使�
     assert.equal((await t.runtimeProbe()).disposed, true);
   } finally { t.kill(); }
 });
+
+test('R-05：installProxy 返回后第二微任务卸载，局部代理句柄必须恰好释放一次并恢复 env', async () => {
+  const t = await boot({ fakeCore: true, egress: 'ok', shutdownOnProxyInstall: true });
+  try {
+    const before = await t.runtimeProbe();
+    const result = await t.call({ action: 'connect' }, 8_000);
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error?.code, 'tunnel-cancelled', JSON.stringify(result));
+    await t.wait(80);
+    const probe = await t.runtimeProbe();
+    assert.equal(probe.proxyInstalls, 1, '必须确实安装了代理才能命中窗口');
+    assert.equal(probe.proxyDisposes, 1, '局部代理句柄必须被释放且只释放一次');
+    assert.equal(probe.proxyDisposeCompletions, 1);
+    assert.equal(probe.hasProxyDispose, false);
+    assert.equal(probe.httpProxy, before.httpProxy, '卸载后 http_proxy 必须回到安装前基线');
+    assert.equal(probe.httpsProxy, before.httpsProxy, '卸载后 https_proxy 必须回到安装前基线');
+    assert.equal(probe.disposed, true);
+    assert.equal(probe.phase, 'idle');
+  } finally { t.kill(); }
+});

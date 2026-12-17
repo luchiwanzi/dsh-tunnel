@@ -231,6 +231,12 @@ let configChain = Promise.resolve();
 let proxyChain = Promise.resolve();
 let proxyOwner = null;
 /**
+ * 已交给 proxyChain 执行或等待的代理句柄。installProxy 返回后、写回 runtime
+ * 之前的窄窗口里，宿主 disposer 看不到 runtime.proxyDispose；局部句柄必须仍
+ * 可被同一把锁识别为已登记，避免与 catch 中的补偿释放重复 dispose。
+ */
+const proxyDisposeLeases = new WeakMap();
+/**
  * 正在进行的 teardown / 代理清理 / 内核退出收尾；新的 connectInternal 在开始
  * 新连接前等它落定，不能只看 runtime 字段是否已被同步摘空（PR15-03）。
  */
@@ -266,6 +272,8 @@ let autoConnectTimer = null;
 let pendingAutoConnect = null;
 let httpProxyPromise;
 let shutdownPromise;
+/** 独立订阅（HTTP / 工具通道）的实例级取消信号；apply / shutdown 时中止旧请求。 */
+let subscribeAbort = new AbortController();
 let hostContext;
 let configuredCorePath = '';
 /** Extra hosts/IPs the user wants pinned to DIRECT, from the plugin config. */
@@ -301,6 +309,7 @@ export function apply(ctx, config = {}) {
   const staleConnectAbort = runtime.connectAbort;
   const staleProxyDispose = runtime.proxyDispose;
   const staleProxyOwner = proxyOwner;
+  const staleSubscribeAbort = subscribeAbort;
   if (staleCoreAbort !== null) {
     try {
       staleCoreAbort.abort();
@@ -317,6 +326,14 @@ export function apply(ctx, config = {}) {
       // 旧请求可能已经结束。
     }
   }
+  if (staleSubscribeAbort !== null && staleSubscribeAbort !== undefined) {
+    try {
+      staleSubscribeAbort.abort();
+    } catch {
+      // 旧订阅请求可能已经结束。
+    }
+  }
+  subscribeAbort = new AbortController();
   if (staleCore !== null) {
     try {
       staleCore.terminate();
@@ -491,7 +508,7 @@ export function apply(ctx, config = {}) {
           if (action === 'status') return { ok: true, message: statusMessage() };
           if (action === 'subscribe') {
             if (typeof args?.url !== 'string' || args.url.trim() === '') throw new Error('subscribe 需要 url 参数');
-            await enqueue(() => updateSubscription(args.url, instanceEpoch), instanceEpoch);
+            await enqueue(() => updateSubscription(args.url, instanceEpoch, subscribeAbort.signal), instanceEpoch);
             return { ok: true, message: statusMessage() };
           }
           if (action === 'import') {
@@ -511,7 +528,9 @@ export function apply(ctx, config = {}) {
           }
           if (action === 'disconnect') {
             // 取消必须插队：连接最长占队列 6 分钟，排队等它跑完就失去了「立即断开」的意义。
-            await disconnectInternal();
+            await disconnectInternal(instanceEpoch);
+            if (instanceEpoch !== stateEpoch) throw staleOperationError();
+            if (runtime.disposed === true) throw cancelledError('插件已卸载');
             return { ok: true, message: statusMessage() };
           }
           if (action === 'select') {
@@ -520,7 +539,7 @@ export function apply(ctx, config = {}) {
             return { ok: true, message: statusMessage() };
           }
           if (action === 'test') {
-            const result = await testEgress();
+            const result = await testEgress(instanceEpoch);
             return { ok: true, message: `出口 IP：${result.ip}（${result.latencyMs} ms）` };
           }
           throw new Error('action 必须是 status、subscribe、import、connect、disconnect、select 或 test');
@@ -971,7 +990,10 @@ function enqueueProxyTask(task) {
  * （C7 注入）。清理后的 env 重放交给 disposeProxyWithinTimeout 统一处理。
  */
 function disposeProxyLease(dispose, ownerToken = null) {
-  return enqueueProxyTask(async () => {
+  if (typeof dispose === 'function' && proxyDisposeLeases.has(dispose)) {
+    return proxyDisposeLeases.get(dispose);
+  }
+  const lease = enqueueProxyTask(async () => {
     if (ownerToken !== null && proxyOwner === ownerToken) {
       proxyOwner = null;
     }
@@ -980,6 +1002,14 @@ function disposeProxyLease(dispose, ownerToken = null) {
     // dispose 完成/超时/迟到后由下方统一按当前归属重放 env（F1）。
     return disposeProxyWithinTimeout(dispose, ownerToken);
   });
+  if (typeof dispose === 'function') proxyDisposeLeases.set(dispose, lease);
+  return lease;
+}
+
+/** 仅按精确 token 摘除某个尚未写回 runtime 的局部代理句柄。 */
+function releaseLocalProxyLease(dispose, ownerToken) {
+  if (typeof dispose !== 'function' || ownerToken === null || proxyOwner !== ownerToken) return Promise.resolve(false);
+  return disposeProxyLease(dispose, ownerToken);
 }
 
 const PROXY_ENV_KEYS = ['http_proxy', 'https_proxy', 'no_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'];
@@ -1320,7 +1350,7 @@ async function dispatch(action, message, instanceEpoch = stateEpoch) {
     if (typeof message.url === 'string' && message.url.includes('***')) {
       throw new Error('订阅链接是脱敏后的展示值，请重新填写完整链接');
     }
-    await enqueue(() => updateSubscription(String(message.url ?? ''), instanceEpoch), instanceEpoch);
+    await enqueue(() => updateSubscription(String(message.url ?? ''), instanceEpoch, subscribeAbort.signal), instanceEpoch);
     return { state: publicState() };
   }
   if (action === 'import') {
@@ -1340,7 +1370,9 @@ async function dispatch(action, message, instanceEpoch = stateEpoch) {
   }
   if (action === 'disconnect') {
     // 取消必须插队：连接最长占队列 6 分钟，排队等它跑完就失去了「立即断开」的意义。
-    await disconnectInternal();
+    await disconnectInternal(instanceEpoch);
+    if (instanceEpoch !== stateEpoch) throw staleOperationError();
+    if (runtime.disposed === true) throw cancelledError('插件已卸载');
     return { state: publicState() };
   }
   if (action === 'select') {
@@ -1348,12 +1380,12 @@ async function dispatch(action, message, instanceEpoch = stateEpoch) {
     return { state: publicState() };
   }
   if (action === 'latency') {
-    const result = await measureLatency(typeof message.name === 'string' ? message.name : '');
+    const result = await measureLatency(typeof message.name === 'string' ? message.name : '', instanceEpoch);
     return { ...result, state: publicState() };
   }
   if (action === 'test') {
     // testEgress 已经返回 { ip, latencyMs, state }，不要再 publicState() 序列化一遍。
-    return testEgress();
+    return testEgress(instanceEpoch);
   }
   if (action === 'setDirectHosts') {
     // 直连名单会写进 config.yaml；已连接时内核仍按旧配置跑，只改内存会让
@@ -1596,6 +1628,9 @@ async function updateSubscription(rawUrl, instanceEpoch = stateEpoch, signal = u
   try {
     response = await fetchSubscription(parsed, signal);
   } catch (error) {
+    if (instanceEpoch !== stateEpoch) throw staleOperationError();
+    if (runtime.disposed === true) throw cancelledError('插件已卸载');
+    if (signal?.aborted === true) throw cancelledError();
     throw new Error(`获取订阅失败：${errorMessage(error).split(url).join('<订阅链接>')}`);
   }
   assertInstanceCurrent(instanceEpoch);
@@ -1604,7 +1639,17 @@ async function updateSubscription(rawUrl, instanceEpoch = stateEpoch, signal = u
     throw new Error(`订阅地址返回 HTTP ${response.status}`);
   }
   if (response.body === null) throw new Error('订阅地址没有返回内容');
-  const body = await readCapped(response.body, MAX_SUBSCRIPTION_BYTES, '订阅内容', undefined, signal);
+  let body;
+  try {
+    body = await readCapped(response.body, MAX_SUBSCRIPTION_BYTES, '订阅内容', undefined, signal);
+  } catch (error) {
+    // 独立订阅的实例级取消：卸载/重载必须按语义区分，不能把正文读取中断
+    // 当成普通超时或网络错误。
+    if (instanceEpoch !== stateEpoch) throw staleOperationError();
+    if (runtime.disposed === true) throw cancelledError('插件已卸载');
+    if (error?.code === 'tunnel-cancelled') throw error;
+    throw error;
+  }
   assertInstanceCurrent(instanceEpoch);
   if (signal?.aborted === true) throw cancelledError();
   if (body.trim().startsWith('<')) throw new Error('订阅地址返回了网页而不是节点配置，请检查链接是否需要 Clash UA 或已过期');
@@ -2138,6 +2183,7 @@ async function connectInternal(epoch, instanceEpoch) {
     // 自己的局部资源，不能用 teardownRuntime() 动新尝试的 runtime/phase（PR15-03）。
     const superseded = runtime.connectGeneration !== connectGeneration;
     const cancelled = runtime.cancelRequested === true || runtime.disposed === true;
+    const disconnectEpochAtCatch = runtime.userDisconnectEpoch;
     // 内核在连接中退出：failFromCoreExit 已递增 generation 并开始清理/写错误态。
     // 这次连接只能清理自己的局部资源，不能 teardownRuntime 覆盖它的 error/lastError。
     const coreLost = coreGeneration !== null
@@ -2145,6 +2191,15 @@ async function connectInternal(epoch, instanceEpoch) {
       && !staleInstance
       && !superseded
       && !cancelled;
+    // R-05：取消/卸载可能落在 installProxy 返回后、runtime.proxyDispose 写回
+    // 之前；局部句柄还没进入 runtime，teardownRuntime 找不到它。这里只按精确
+    // token 释放，且只在仍是当前 owner 时执行（不会碰新连接/新实例的代理）。
+    if (!staleInstance && !superseded && !coreLost && typeof localProxyDispose === 'function'
+      && (cancelled || runtime.userDisconnectEpoch !== disconnectEpochAtCatch)
+      && runtime.proxyDispose === null && proxyOwner === configToken) {
+      await releaseLocalProxyLease(localProxyDispose, configToken);
+      localProxyDispose = null;
+    }
     if (staleInstance || superseded || coreLost) {
       await cleanupStaleConnect(localHandle, localAbort, localProxyDispose, configToken);
       if (coreLost) {
@@ -2169,7 +2224,7 @@ async function connectInternal(epoch, instanceEpoch) {
     await teardownRuntime();
     // teardown 的 await 期间可能已有新连接接管：旧尝试不能再覆盖新尝试的 phase。
     if (runtime.connectGeneration !== connectGeneration || instanceEpoch !== stateEpoch) throw error;
-    if (cancelled) {
+    if (cancelled || runtime.disposed === true || runtime.userDisconnectEpoch !== disconnectEpochAtCatch) {
       // 取消仍要从 HTTP 层返回 ok:false（调用方需要知道这次连接没成），但必须
       // 带独立错误码：前端据 code 决定不弹红条，而不是把「取消」当故障。
       runtime.lastError = null;
@@ -2321,8 +2376,7 @@ async function resolveProxyServers(nodes, storedHosts) {
   }
 }
 
-async function disconnectInternal() {
-  const instanceEpoch = stateEpoch;
+async function disconnectInternal(instanceEpoch = stateEpoch) {
   // 用户亲手点断开：让所有排队中的连接作废，包括还没到点的启动自动连接。
   // 这是**唯一**递增点 —— 失败清理不算用户意图（见 teardownRuntime 注释）。
   runtime.userDisconnectEpoch += 1;
@@ -2477,12 +2531,28 @@ async function selectOnCore(group, name, signal = undefined) {
   });
 }
 
-async function measureLatency(name) {
+async function measureLatency(name, instanceEpoch = stateEpoch) {
+  assertInstanceCurrent(instanceEpoch);
   if (!runtime.connected || runtime.apiPort === null || runtime.secret === null) {
     throw new Error('请先连接后再测速');
   }
+  const generation = runtime.generation;
+  const userDisconnectEpoch = runtime.userDisconnectEpoch;
   if (name.trim() !== '') {
-    const delay = await delayFor(name.trim());
+    let delay;
+    try {
+      delay = await delayFor(name.trim());
+    } catch (error) {
+      assertInstanceCurrent(instanceEpoch);
+      if (runtime.generation !== generation || runtime.userDisconnectEpoch !== userDisconnectEpoch || runtime.connected !== true) {
+        throw cancelledError('连接已断开，本次测速已作废');
+      }
+      throw error;
+    }
+    assertInstanceCurrent(instanceEpoch);
+    if (runtime.generation !== generation || runtime.userDisconnectEpoch !== userDisconnectEpoch || runtime.connected !== true) {
+      throw cancelledError('连接已断开，本次测速已作废');
+    }
     return { results: { [name.trim()]: delay } };
   }
   // 只测能用的节点：隐藏节点在内核的组里根本不存在，测了只会全部返回 null。
@@ -2501,6 +2571,10 @@ async function measureLatency(name) {
     }
   });
   await Promise.all(workers);
+  assertInstanceCurrent(instanceEpoch);
+  if (runtime.generation !== generation || runtime.userDisconnectEpoch !== userDisconnectEpoch || runtime.connected !== true) {
+    throw cancelledError('连接已断开，本次测速已作废');
+  }
   return { results, tested: names.length, total: usable.length };
 }
 
@@ -2645,31 +2719,32 @@ async function runEgressCheck() {
   return { ok: false, error: lastError || '没有可用的出口检测服务' };
 }
 
-async function testEgress() {
+async function testEgress(instanceEpoch = stateEpoch) {
+  assertInstanceCurrent(instanceEpoch);
   if (!runtime.connected) throw new Error('请先连接后再测试出口');
   // 手动测速与后台探测只保留最后发起的那一次结论。
   const epoch = ++runtime.egressEpoch;
   const result = await runEgressCheck();
+  assertInstanceCurrent(instanceEpoch);
   const current = runtime.connected === true && epoch === runtime.egressEpoch;
+  if (!current) throw cancelledError('连接已断开或探测已被新的检测取代，本次出口测试已作废');
   if (!result.ok) {
-    if (current) {
-      // 手动测试失败后，本连接此前的出口 IP 结论就不再成立；不清掉会同时
-      // 显示「出口异常」和旧的出口 IP（外部核对项 C2）。
-      runtime.exitIp = null;
-      // 手动测试与后台探测共用同一套诊断：一次网络抖动不该把「检测服务被拦 /
-      // IPv6 未启用」这种可执行结论替换成裸 `fetch failed`，而且之后不会再
-      // 有探测来纠正它（egressChecking 只在连接建立时触发一次）。
-      const message = await describeEgressFailure(result.error);
-      if (runtime.connected === true && epoch === runtime.egressEpoch) {
-        runtime.egress = { status: 'failed', message, latencyMs: null };
-      }
+    // 手动测试失败后，本连接此前的出口 IP 结论就不再成立；不清掉会同时
+    // 显示「出口异常」和旧的出口 IP（外部核对项 C2）。
+    runtime.exitIp = null;
+    // 手动测试与后台探测共用同一套诊断：一次网络抖动不该把「检测服务被拦 /
+    // IPv6 未启用」这种可执行结论替换成裸 `fetch failed`，而且之后不会再
+    // 有探测来纠正它（egressChecking 只在连接建立时触发一次）。
+    const message = await describeEgressFailure(result.error);
+    assertInstanceCurrent(instanceEpoch);
+    if (runtime.connected !== true || epoch !== runtime.egressEpoch) {
+      throw cancelledError('连接已断开或探测已被新的检测取代，本次出口测试已作废');
     }
+    runtime.egress = { status: 'failed', message, latencyMs: null };
     throw new Error(`出口测试失败：${result.error}`);
   }
-  if (current) {
-    runtime.exitIp = result.ip;
-    runtime.egress = { status: 'ok', message: null, latencyMs: result.latencyMs };
-  }
+  runtime.exitIp = result.ip;
+  runtime.egress = { status: 'ok', message: null, latencyMs: result.latencyMs };
   return { ip: result.ip, latencyMs: result.latencyMs, state: publicState() };
 }
 
@@ -2824,6 +2899,11 @@ async function shutdown(ownerEpoch = stateEpoch) {
   const epoch = ownerEpoch;
   shutdownPromise = (async () => {
     runtime.disposed = true;
+    try {
+      subscribeAbort.abort();
+    } catch {
+      // 旧订阅请求可能已经结束。
+    }
     if (autoConnectTimer !== null) {
       clearTimeout(autoConnectTimer);
       autoConnectTimer = null;

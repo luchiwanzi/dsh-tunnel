@@ -127,3 +127,28 @@ test('F3 短暂 EBUSY 重试成功后：开关与订阅都成功且三份状态�
     assert.equal(disk.autoConnect, true);
   } finally { t.kill(); }
 });
+
+test('R-03 M09：重载发生在 rename 退避等待内，旧实例不得再发起下一次 rename', async () => {
+  const t = await boot({
+    nodes: [demoNode],
+    autoConnect: false,
+    stateRenameFailures: [{ index: 0, code: 'EBUSY', count: 1 }],
+    stateRetryDelayMs: 800,
+  });
+  try {
+    const pending = t.call({ action: 'setIpv6', ipv6: true }, 8_000);
+    await waitUntil(async () => (await t.runtimeProbe()).stateRenames >= 1, '第一次 rename 失败进入退避');
+    await t.reapply();
+    const res = await pending;
+    assert.equal(res.ok, false, '旧写盘必须因重载作废');
+    assert.match(res.error?.message ?? '', /插件已重新加载，本次状态写入已作废/);
+    assert.notEqual(res.error?.code, 'tunnel-cancelled');
+    await sleep(1_100);
+    const probe = await t.runtimeProbe();
+    assert.equal(probe.stateRenames, 1, '退避期间重载后不能再发起第二次 rename');
+    const disk = await t.disk();
+    assert.equal(disk.ipv6, false, '磁盘必须保持旧值');
+    const state = await t.state();
+    assert.equal(state.subscription.ipv6, false, '新实例内存必须保持旧值');
+  } finally { t.kill(); }
+});
