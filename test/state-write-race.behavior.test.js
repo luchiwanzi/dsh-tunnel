@@ -66,11 +66,10 @@ test('F2 previous 为 null（原本没有 state.json）时，回滚语义是文�
   } finally { t.kill(); }
 });
 
-// F3（PR15 已知、按合并纪律保留的问题）：PR15 自身未回填候选状态，本用例在 PR15
-// 的修复分支上预期失败；PR16/PR17 通过。这里不把它伪装为通过，也不删弱断言。
-// 发布约束：#15 与 #16 同批合并且 #15 不单独发布（F3-B）。
+// F3：PR15 自身未回填候选状态，本用例在 PR15 上会失败（按 F3-B 合并纪律保留
+// 已知缺陷，不能删弱断言）；PR16/PR17 已由候选状态修复，必须通过。
 for (const action of ['import', 'clear']) {
-  test(`F3（PR15 已知、不阻塞本 PR 合并但须同批）并发 setAutoConnect 与 ${action} 写盘失败：内存/磁盘/开关必须一致`, { skip: 'F3-B: PR15 保留 F3，按纪律与 PR16 同批合并且不单独发布' }, async () => {
+  test(`F3 并发 setAutoConnect 与 ${action} 写盘失败：内存/磁盘/开关必须一致`, async () => {
     for (const code of ['ENOSPC', 'EPERM', 'EACCES']) {
       const t = await boot({
         nodes: [demoNode],
