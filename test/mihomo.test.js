@@ -1,11 +1,11 @@
-﻿// mihomo.js 内核二进制 pin 校验的单元测试。
+// mihomo.js 内核二进制 pin 校验的单元测试。
 //
 // 覆盖 verifyCoreBinary 的关键路径：有 pin 命中/不命中、无 pin 跳过（不读文件）、
 // 读失败 fail-closed、错误信息含平台/路径/双 hash。platform/arch 可注入，
 // 测试不依赖真实运行平台。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile, mkdtemp, rm, readdir, readFile } from 'node:fs/promises';
+import { writeFile, mkdtemp, rm, readdir, readFile, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -466,6 +466,7 @@ test('downloadGeodata：rename 失败必须清理临时文件且不改动目标'
 test('R-12：入口清理陈旧随机 .download/.tmp，保留正式文件、无关文件与活跃临时文件', async () => {
   const { cleanupStaleTempFiles, __testTempFiles } = await import('../lib/mihomo.js');
   const dir = await mkdtemp(path.join(tmpdir(), 'mihomo-stale-temp-'));
+  const old = new Date(Date.now() - 60 * 60 * 1000);
   const stale = [
     'mihomo.deadbeef.download',
     'GeoSite.dat.12345678.download',
@@ -474,23 +475,57 @@ test('R-12：入口清理陈旧随机 .download/.tmp，保留正式文件、无�
     'GeoIP.dat.12345678.tmp',
   ];
   const active = path.join(dir, 'mihomo.cafebabe.download');
+  const freshLegacy = 'GeoSite.dat.feedface.download';
   try {
-    for (const name of stale) await writeFile(path.join(dir, name), 'stale');
+    for (const name of stale) {
+      await writeFile(path.join(dir, name), 'stale');
+      await utimes(path.join(dir, name), old, old);
+    }
+    await writeFile(path.join(dir, freshLegacy), 'fresh legacy');
     await writeFile(path.join(dir, 'GeoSite.dat'), 'official');
     await writeFile(path.join(dir, 'mihomo'), 'core');
     await writeFile(path.join(dir, 'unrelated.download'), 'keep');
     await writeFile(active, 'active');
+    // 活跃登记必须能保护即使已经超过旧文件年龄阈值的同进程临时文件。
+    await utimes(active, old, old);
     __testTempFiles.add(active);
     await cleanupStaleTempFiles([dir]);
     const left = await readdir(dir);
     for (const name of stale) assert.equal(left.includes(name), false, `陈旧临时文件必须清理：${name}`);
     assert.ok(left.includes('mihomo.cafebabe.download'), '正在写入的活跃临时文件不能被误删');
+    assert.ok(left.includes(freshLegacy), '没有 PID 的近期旧版临时文件不能被另一进程误删');
     assert.ok(left.includes('GeoSite.dat'), '正式 geodata 不能被清理');
     assert.ok(left.includes('mihomo'), '正式内核文件不能被清理');
     assert.ok(left.includes('unrelated.download'), '无关文件不能被清理');
     await assert.doesNotReject(() => cleanupStaleTempFiles([path.join(dir, 'does-not-exist')]));
   } finally {
     __testTempFiles.delete(active);
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('R-12 跨进程：活跃临时文件不被其他进程清理，进程退出后遗留文件可被清理', async () => {
+  const { cleanupStaleTempFiles } = await import('../lib/mihomo.js');
+  const dir = await mkdtemp(path.join(tmpdir(), 'mihomo-cross-process-temp-'));
+  // 使用测试进程的父进程（另一个真实存活的进程）与一个确定不存在的 PID；
+  // 不依赖受限测试环境可能禁止的子进程 spawn。
+  const livePid = process.ppid;
+  const deadPid = 2_147_483_647;
+  let deadPidUnused = false;
+  try { process.kill(deadPid, 0); } catch (error) { deadPidUnused = error?.code === 'ESRCH'; }
+  assert.ok(Number.isSafeInteger(livePid) && livePid > 0, '需要真实父进程 PID');
+  assert.ok(deadPidUnused, '测试用大 PID 必须确认不存在');
+  const liveName = `mihomo.${livePid}.deadbeef.download`;
+  const deadName = `mihomo.${deadPid}.deadbeef.download`;
+  try {
+    await writeFile(path.join(dir, liveName), 'active in another live process');
+    await writeFile(path.join(dir, deadName), 'left by an exited process');
+    await utimes(path.join(dir, liveName), new Date(Date.now() - 60 * 60 * 1000), new Date(Date.now() - 60 * 60 * 1000));
+    await cleanupStaleTempFiles([dir]);
+    const left = await readdir(dir);
+    assert.ok(left.includes(liveName), '另一个进程仍存活时，不能清理它的活跃临时文件');
+    assert.equal(left.includes(deadName), false, '创建进程已退出时，遗留临时文件应被清理');
+  } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
