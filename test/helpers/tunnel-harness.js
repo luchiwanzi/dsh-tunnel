@@ -39,6 +39,8 @@ export async function boot({
   egress = 'ok',
   // 假内核的节点延迟测试是否通过：false 模拟「节点本身不可达」。
   nodeDelay = true,
+  // 假内核 /proxies/<node>/delay 的响应延迟：把 latency 停在 await 上（R-02/R-08）。
+  nodeDelayMs = 0,
   // 假内核 /version 的响应延迟：把连接停在 spawn 之后、waitForCore 期间（B3b）。
   coreApiDelayMs = 0,
   // 假内核 handle.waitForExit() 的延迟：让旧连接的 stale cleanup 晚于新连接 install。
@@ -67,6 +69,10 @@ export async function boot({
   stateWriteDelayMs = 0,
   // 逐次延迟 state.json 的临时文件写入（第 1 次、第 2 次…）：让旧写盘慢、新写盘快（Q4）。
   stateWriteDelays = null,
+  // 让指定序号的 state.json 临时文件写入失败（0 = 第 1 次写入），用于失败并发测试。
+  stateWriteFailAt = null,
+  // 拉长 renameWithRetry 的 20/40ms 退避窗口（R-03 M09），仅测试注入。
+  stateRetryDelayMs = 0,
   // 延迟 state.json 的 rename（Q3 检查已通过之后），用于命中写盘后复查（A7）。
   stateRenameDelayMs = 0,
   // 按 rename 序号（0 起）分别延迟 state.json 的提交。
@@ -79,9 +85,20 @@ export async function boot({
   stateChmodDelays = null,
   // 入口预置一个可控延迟的遗留 proxyDispose，用于覆盖 teardown 后复查（C7）。
   leftoverProxyDisposeDelayMs = 0,
+  // 模拟宿主在代理 install 返回后立即（第二微任务）卸载：覆盖 R-05 窄窗口。
+  shutdownOnProxyInstall = false,
+  // 假内核 PUT /proxies/<group> 返回 502：用于构造 spawn 后的连接失败（R-07）。
+  selectFail = false,
+  // 让订阅抓取进入「已收到响应头、正文永不结束」的卡住状态（R-11/M12）。
+  subscriptionStall = false,
+  // 把外部 geodata 目录与 DATA_DIR 分开（R-04 外部分支取消测试）。
+  externalGeodata = false,
   // 宿主 Connection API：legacy（requestRejection）或 dsh3（admit + Peer）。
   connectionApi = 'legacy',
+  // WebServer 传入的 Peer 身份：owner 或 viewer。
   connectionPeerKind = 'owner',
+  // 假装运维目录里没有 GeoSite/GeoIP：走 mihomo 的「外部目录缺失」分支（A2）。
+  missingGeodata = false,
 } = {}) {
   seq += 1;
   const dir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-w' + seq + '-'));
@@ -104,6 +121,7 @@ export async function boot({
       fakeCore,
       egress,
       nodeDelay,
+      nodeDelayMs,
       coreApiDelayMs,
       coreWaitForExitMs,
       egressDelayMs,
@@ -117,14 +135,21 @@ export async function boot({
       removeConfigDelayMs,
       stateWriteDelayMs,
       stateWriteDelays,
+      stateWriteFailAt,
+      stateRetryDelayMs,
       stateRenameDelayMs,
       stateRenameDelays,
       stateRenameFailures,
       stateChmodDelayMs,
       stateChmodDelays,
       leftoverProxyDisposeDelayMs,
+      shutdownOnProxyInstall,
+      selectFail,
+      subscriptionStall,
+      externalGeodata,
       connectionApi,
       connectionPeerKind,
+      missingGeodata,
     },
   });
 
@@ -182,6 +207,8 @@ export async function boot({
   const setEgressMode = (mode) => send({ type: 'egressMode', mode });
   /** 让假内核真实退出（走 handle.done → failFromCoreExit）。可指定第 N 个内核（0 起）。 */
   const crashCore = (index = null) => send({ type: 'crashCore', index });
+  /** 武装下一次 PUT /proxies/<group>：其响应正常返回给 selectNode 之前触发热重载（M13）。 */
+  const armSelectReload = () => send({ type: 'armSelectReload' });
   /** 假内核的 spawn / terminate 次数：守护热重载不丢内核。 */
   const coreStats = () => send({ type: 'coreStats' });
   /** 只读运行时探针：断言没有旧流程把 proxyDispose/coreHandle 写回新实例。 */
@@ -203,5 +230,5 @@ export async function boot({
       .finally(() => { rm(dir, { recursive: true, force: true }).catch(() => {}); });
   };
 
-  return { call, callBatch, tool, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode, crashCore, coreStats, runtimeProbe, shutdown };
+  return { call, callBatch, tool, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode, crashCore, armSelectReload, coreStats, runtimeProbe, shutdown };
 }

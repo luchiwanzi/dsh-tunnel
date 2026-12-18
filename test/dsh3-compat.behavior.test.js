@@ -45,6 +45,33 @@ test('DSH 0.3 没有 Peer 的旧调用形态也必须走 admit 兜底', async ()
 });
 
 
+test('admit 返回 Promise 时也必须按准入结果处理（Q6）', async () => {
+  const t = await boot({ connectionApi: 'dsh3-async' });
+  try {
+    const res = await t.call({ action: 'state' });
+    assert.equal(res.ok, true, JSON.stringify(res));
+  } finally { t.kill(); }
+});
+
+test('admit 返回对象 rejection 时必须归一化成数字状态码（Q6）', async () => {
+  const t = await boot({ connectionApi: 'dsh3-object' });
+  try {
+    const res = await t.call({ action: 'state' });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 403, '对象 rejection 不能原样赋给 statusCode');
+  } finally { t.kill(); }
+});
+
+test('admit 返回非法 rejection 值时按 403 处理（Q6）', async () => {
+  const t = await boot({ connectionApi: 'dsh3-badvalue' });
+  try {
+    const res = await t.call({ action: 'state' });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 403);
+  } finally { t.kill(); }
+});
+
+
 test('非 owner Peer（LiveShare 读者）必须被拒绝（403）', async () => {
   const t = await boot({ connectionApi: 'dsh3', connectionPeerKind: 'viewer' });
   try {
@@ -52,4 +79,58 @@ test('非 owner Peer（LiveShare 读者）必须被拒绝（403）', async () =>
     assert.equal(res.ok, false);
     assert.equal(res.status, 403, 'viewer 不能读隧道状态');
   } finally { t.kill(); }
+});
+
+test('admission 的 rejection:undefined 按未拒绝处理，并保留 owner 兜底（ISSUE-06）', async () => {
+  const cases = [
+    { mode: 'dsh3-undefined', ok: true, why: '字段存在但值为 undefined 不能当 403' },
+    { mode: 'dsh3-async-undefined', ok: true, why: 'Promise 形态同样按未拒绝处理' },
+    { mode: 'dsh3-undefined-viewer', ok: false, status: 403, why: '无实际拒绝时仍要检查 owner' },
+  ];
+  for (const c of cases) {
+    const t = await boot({ connectionApi: c.mode });
+    try {
+      const res = await t.call({ action: 'state' });
+      assert.equal(res.ok, c.ok, `${c.mode}: ${c.why} :: ${JSON.stringify(res)}`);
+      if (!c.ok) assert.equal(res.status, c.status, c.mode + ' 必须给出数字状态码');
+    } finally { t.kill(); }
+  }
+});
+
+test('admission 状态码矩阵：401/403/503 保留，null/非法值归一为 403，缺失走 peer 兜底（ISSUE-06）', async () => {
+  const cases = [
+    { mode: 'dsh3-401', ok: false, status: 401 },
+    { mode: 'dsh3-403', ok: false, status: 403 },
+    { mode: 'dsh3-503', ok: false, status: 503 },
+    { mode: 'dsh3-null', ok: false, status: 403, why: 'null 不能原样赋给 statusCode' },
+    { mode: 'dsh3-object', ok: false, status: 403 },
+    { mode: 'dsh3-badvalue', ok: false, status: 403 },
+    { mode: 'dsh3-nopeer', ok: true, why: '没有 rejection 字段时走 owner 兜底' },
+  ];
+  for (const c of cases) {
+    const t = await boot({ connectionApi: c.mode });
+    try {
+      const res = await t.call({ action: 'state' });
+      assert.equal(res.ok, c.ok, `${c.mode} :: ${JSON.stringify(res)}`);
+      if (!c.ok) assert.equal(res.status, c.status, c.mode + ' 必须给出合法数字状态码' + (c.why ? '：' + c.why : ''));
+    } finally { t.kill(); }
+  }
+});
+
+test('旧宿主 requestRejection：undefined 放行，其余拒绝归一化为合法数字（ISSUE-06 兼容）', async () => {
+  const cases = [
+    { mode: 'legacy', ok: true },
+    { mode: 'legacy-401', ok: false, status: 401 },
+    { mode: 'legacy-object', ok: false, status: 403 },
+    { mode: 'legacy-null', ok: false, status: 403 },
+    { mode: 'legacy-string', ok: false, status: 403 },
+  ];
+  for (const c of cases) {
+    const t = await boot({ connectionApi: c.mode });
+    try {
+      const res = await t.call({ action: 'state' });
+      assert.equal(res.ok, c.ok, `${c.mode} :: ${JSON.stringify(res)}`);
+      if (!c.ok) assert.equal(res.status, c.status, c.mode);
+    } finally { t.kill(); }
+  }
 });
