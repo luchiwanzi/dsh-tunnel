@@ -26,7 +26,7 @@
 ### 能力边界
 
 - 本插件只解决**网络路径**，不提供模型账号、API Key、代理订阅、节点或流量。实际能否打开某个站点，还取决于节点地区、目标站点的访问策略、账号权限和服务条款。
-- 这是 DSH 的**进程级 HTTP 代理**，不是 VPN、TUN 或系统代理。它不会自动代理本地浏览器，也不会接管任意外部程序、原始 TCP/UDP、独立终端或应用内自建网络栈。
+- 这是 DSH 的**进程级 HTTP 代理**，不是 VPN、TUN 或系统代理。它不会自动代理本地浏览器，也不会接管任意外部程序、原始 TCP/UDP 或应用内自建网络栈；从 DSH 启动的子进程是否遵循代理环境取决于其启动方式，不能只看「插件已连接」。
 - 对于遵循 DSH 代理策略的 HTTP(S) 请求，按设计覆盖模型请求、`web_fetch`、`web_search` 和 MCP；`web_fetch` 使用 DSH 的全局调度器。工具或 MCP 服务器自行启动的子进程能否继承，取决于其启动方式与网络栈，不能只看「插件已连接」。**`web_search` 也可能由搜索服务代取网页，而不是从本机直连目标站点。**
 - 实际可用性受节点、目标站点策略、代理链和 DSH 版本影响；本仓库提供的是实现与安全边界，不保证绕过任何站点的地区限制。请遵守所在地适用法律及相关服务条款。
 
@@ -36,8 +36,8 @@
 
 | 目标 | 默认路径（已连接且分流生效） | 在哪里处理 |
 |---|---|---|
-| GitHub、Hugging Face 等境外网站 | 通常不命中 `GEOSITE,cn` / `GEOIP,CN`，由兜底规则 `MATCH` 送到所选节点 | 无需加名单；先检查节点和出口。若分流数据库缺失，本次连接会退化为全部走节点（见下文）。 |
-| GitHub 上打不开的仓库、`raw.githubusercontent.com` 文件、`api.github.com` 请求 | 与普通 HTTPS 目标一样由 DSH 发起出网请求 | 在 DSH 中用 `web_fetch` 等工具访问；若改用插件自己的订阅下载、Git 安装命令或独立终端，需要另行确认它们的网络路径。 |
+| GitHub、Hugging Face 等境外网站 | 通常不命中 `GEOSITE,cn` / `GEOIP,CN`，由兜底规则 `MATCH` 送到所选节点 | 无需加名单；先检查节点和出口。若分流数据库缺失，本次连接会关闭国内分流，除本地、私有等内置直连外都走节点（见下文）。 |
+| GitHub 上打不开的仓库、`raw.githubusercontent.com` 文件、`api.github.com` 请求 | 与普通 HTTPS 目标一样由 DSH 发起出网请求 | 在 DSH 中用 `web_fetch` 等工具访问；若改用插件自己的订阅下载、Git 安装命令或独立终端，需要另行确认它们是否继承了 DSH 的代理环境。 |
 | 想让某个国内或混合站点始终直连，例如 `git.example.cn` | 插件把它写成 `DIRECT` 规则，让 mihomo 直接拨号，不经所选节点 | **设置 → 外网连接 → 直连名单**，或插件配置的 `directHosts`。 |
 | 想让 WorkBuddy 等指定域名连 mihomo 都不经过 | 插件内置少量精确域名的 `NO_PROXY`，让 DSH 自己直连 | 默认已包含；设置页没有编辑入口，已有的 `NO_PROXY` 环境值会被追加保留。 |
 
@@ -55,7 +55,7 @@
 
 ### 国内直连与直连名单
 
-连接后默认启用两条国内直连规则 `GEOSITE,cn`、`GEOIP,CN`，并在它们之后应用你的直连名单，最后才是 `MATCH → 所选节点`。所以 **域名/IP 命中直连规则的走 `DIRECT`，未命中的（包括绝大多数境外站点）走节点**。数据库不可用时，本次连接仍会启动，但分流被关闭，**全部流量都走节点**，设置页会明确提示；这不是 GitHub 访问失败或需要给 GitHub 加名单的证据。
+连接后默认启用两条国内直连规则 `GEOSITE,cn`、`GEOIP,CN`，并在它们之后应用你的直连名单，最后才是 `MATCH → 所选节点`。所以 **域名/IP 命中直连规则的走 `DIRECT`，未命中的（包括绝大多数境外站点）走节点**。数据库不可用时，本次连接仍会启动，但国内分流被关闭：**除本地、私有等内置直连外，其余流量都走节点**，设置页会明确提示；这不是 GitHub 访问失败或需要给 GitHub 加名单的证据。
 
 首次下载数据库时，插件从 jsDelivr 和 GitHub 对应的固定 commit 拉取，多个源依次尝试，每个文件最多等待 180 秒；下载或已缓存文件都按内置 SHA256 校验。数据库不会自动更新，需要更新时由维护者同步修改 [`lib/mihomo.js`](lib/mihomo.js) 中的 `GEODATA_COMMIT` 与 `GEODATA_SHA256`。
 
@@ -92,22 +92,22 @@ dsh plugin --profile desktop add 'git+https://github.com/luchiwanzi/dsh-tunnel.g
 
 npm 的 `latest` 只在发布新版本时推进；Git 安装跟随 `main`，**可能早于下一次 npm 发布**，而且拉取 GitHub 本身也需要网络。生产环境优先使用 npm 版本。命令由 DSH 转发给 profile 内的 pnpm。
 
-**升级到 DSH 0.3：** 如设置页没有显示原来的节点，重新进入 **设置 → 外网连接**，粘贴订阅链接并点 **保存并解析**，或用 **粘贴 YAML** 重新导入，确认节点出现后选择并连接。DSH 0.3 的插件宿主与旧版不同，旧状态可能没有迁移过来；项目 README 记录该插件已在 DSH 0.3.0-rc.1 验证，本次文档核对读取的 DSH 安装版本为 0.3.0-rc.4。若已正常显示并能连接，不必重复导入。
+**升级到 DSH 0.3：** 如设置页没有显示原来的节点，重新进入 **设置 → 外网连接**，粘贴订阅链接并点 **保存并解析**，或用 **粘贴 YAML** 重新导入，确认节点出现后选择并连接。DSH 0.3 的插件宿主与旧版不同，旧状态可能没有迁移过来；项目记录该插件已在 DSH 0.3.0-rc.1 验证。若已正常显示并能连接，不必重复导入。
 
 **卸载：** 先断开，再运行下面对应来源的命令。订阅令牌和节点凭据保存在数据目录，卸载前请备份需要保留的配置；仓库本身不包含任何个人订阅或节点凭据。
 
 ```bash
 dsh plugin --profile desktop remove @wanziya/dsh-tunnel
-# 如从 Git 安装，按依赖名移除：
-dsh plugin --profile desktop remove dsh-tunnel
 ```
+
+如果该命令提示找不到包，请查看 profile 的 `package.json` 中 `dependencies` 的实际键名，再用它执行 `remove`。
 
 ## 主要功能
 
 - **导入与节点切换**：Clash / mihomo YAML（保留内联 `proxies`）、Base64 或明文节点链接列表、v2rayN 单节点链接。YAML 的 `proxies` 支持 `ss`、`ssr`、`vmess`、`vless`（含 Reality）、`trojan`、`hysteria`、`hysteria2`、`tuic`、`snell`、`socks5`、`http`、`wireguard`、`ssh`、`mieru`、`anytls` 等内核支持的类型；链接列表支持 `ss`、`vmess`、`vless`、`trojan`、`hysteria2`、`tuic`、`socks5`、`http` 等。不支持的条目会被跳过并给出提示，最多保留 500 个节点。
 - **本地 mihomo 编排**：用生成的规则配置启动 mihomo v1.19.33，提供本地 HTTP/SOCKS 混合代理和仅回环的管理接口；不采用订阅自带的代理组和分流规则，只创建一个 `select` 组。
 - **连接与诊断**：连接前用内核检查生成的配置；连接后做后台出口自检，可手动 **测试出口**；节点列表的 **测速全部** 是本地到节点的握手延迟，不等同于访问任意网站的速度。
-- **国内直连与自定义直连**：默认 `GEOSITE,cn` / `GEOIP,CN`，另有自定义域名、IP、CIDR 直连名单。回环、私有和部分保留地址直接出网，规则顺序见 [`buildConfig()`](lib/mihomo.js)。
+- **国内直连与自定义直连**：默认 `GEOSITE,cn` / `GEOIP,CN`，另有自定义域名、IP、CIDR 直连名单。内置规则还会把 localhost、回环、私有网段和链路本地地址（`169.254.0.0/16`）放行直连，规则顺序见 [`buildConfig()`](lib/mihomo.js)。
 - **纯 IPv6 节点与 IPv6 开关**：连接前把仅有 AAAA 解析结果的节点服务器钉入 `hosts`；字面量 IPv6 节点及普通域名的 AAAA 解析由 **启用 IPv6** 开关控制（默认关闭，全局生效）。
 - **自动连接**：**测试出口** 下方的 **自动连接**，默认关闭；开启后下次打开 DSH 自动用当前节点连接。只由用户改开关，连接、断开、失败都不会改写它；启动后延迟约 1.2 秒再连接，无可用节点时跳过。
 - **安全控制**：默认隐藏 `skip-cert-verify` / `allowInsecure` 节点，可手动允许；订阅凭据不原样回传前端；连接后不会修改系统网络。
@@ -121,7 +121,7 @@ dsh plugin --profile desktop remove dsh-tunnel
 
 ### 智能体工具
 
-工具名是 `tunnel_connection`，参数只有 `action`，按操作使用 `url`、`content` 或 `node`：
+工具名是 `tunnel_connection`。必填参数是 `action`；按操作另传 `url`、`content` 或 `node`：
 
 | `action` | 用途 |
 |---|---|
@@ -167,7 +167,7 @@ export DSH_TUNNEL_CORE_PATH=/absolute/path/to/mihomo
 | 现象 | 优先检查 |
 |---|---|
 | `web_fetch` 打不开 GitHub，但浏览器能打开 | 确认 DSH 已连接且节点可用；先 **测试出口**，再在 DSH 内请求 `https://api.github.com/repos/luchiwanzi/dsh-tunnel` 或 `https://raw.githubusercontent.com/luchiwanzi/dsh-tunnel/main/README.md`。检查是否在直连名单误加了 GitHub 或它的父域；DSH 的进程代理不会自动覆盖浏览器或独立终端。 |
-| 国内网站变慢，或国内服务连接失败 | 看设置页是否提示分流数据库缺失并回退为全局代理；有提示就补齐规则数据库或配置 `DSH_TUNNEL_GEODATA_DIR`，否则该次连接国内流量也会走节点。个别服务仍失败可先断开，再把其精确域名加入直连名单测试。 |
+| 国内网站变慢，或国内服务连接失败 | 看设置页是否提示分流数据库缺失并回退为全局代理；有提示就补齐规则数据库或配置 `DSH_TUNNEL_GEODATA_DIR`，否则该次连接会关闭国内分流，国内流量也会走节点。个别服务仍失败可先断开，再把其精确域名加入直连名单测试。 |
 | 显示「已连接，但出口不通 / 出口异常」 | 先读状态中的诊断：节点是否可达、是否需要 IPv6、出口检测服务是否被拦。出口自检只验证三个 IP 回显服务，不代表所有网站都通。 |
 | 连接超时、启动慢 | 首次连接需下载约 27 MB 数据库，耗时取决于到镜像的网络；检查节点是否被地区限制，以及 **IPv6** 开关。私有、本地或内网目标会被直接拒绝。 |
 | 订阅链接更新失败 | 链接导入不沿用所选节点；确认当前直连或已有的 DSH 代理能访问订阅地址。也可以改用 **粘贴 YAML**；链接不能内嵌用户名和密码，也不接受 HTTPS 到 HTTP 的降级。 |

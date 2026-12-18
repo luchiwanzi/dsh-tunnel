@@ -26,7 +26,7 @@
 ### Scope and limits
 
 - This plugin solves **network routing only**. It does not provide model accounts, API keys, subscriptions, nodes or quota. Whether a particular site opens also depends on the node's region, the site's access policy, account permissions and terms of service.
-- It is a **process-level HTTP proxy for DSH**, not a VPN, TUN device or system proxy. It does not proxy your browser automatically, nor arbitrary external programs, raw TCP/UDP, an independent terminal, or an application's own network stack.
+- It is a **process-level HTTP proxy for DSH**, not a VPN, TUN device or system proxy. It does not proxy your browser automatically, nor arbitrary external programs, raw TCP/UDP or an application's own network stack. Whether a subprocess started from DSH follows the proxy environment depends on how it is spawned; "Connected" in the plugin alone does not guarantee it.
 - For HTTP(S) requests that follow the DSH proxy policy, this covers model requests, `web_fetch`, `web_search` and MCP by design; `web_fetch` uses DSH's global dispatcher. Whether a child process started by a tool or MCP server inherits the proxy depends on how it is spawned and its network stack; "Connected" in the plugin alone does not guarantee it. **`web_search` may also have pages fetched by the search service rather than directly from this machine.**
 - Real-world availability depends on the node, target-site policy, proxy chain and DSH version. This repository describes its implementation and security boundaries; it does not guarantee bypassing any site's regional restrictions. Follow applicable local laws and the relevant terms of service.
 
@@ -36,8 +36,8 @@ There is **no** "enable GitHub" or "choose which sites to proxy" switch. **After
 
 | Target | Default path (connected, with split routing active) | Where to handle it |
 |---|---|---|
-| Overseas sites such as GitHub and Hugging Face | Normally not matched by `GEOSITE,cn` / `GEOIP,CN`; the fallback `MATCH` sends them to the selected node | Nothing to add; check the node and exit first. If the rule databases are missing, that connection falls back to sending everything through the node (see below). |
-| A GitHub repository, `raw.githubusercontent.com` file or `api.github.com` request that fails | Like any other HTTPS target, it is fetched by DSH | Use `web_fetch` or another DSH tool. If you use the plugin's own subscription download, a Git install command or a separate terminal, verify that path separately. |
+| Overseas sites such as GitHub and Hugging Face | Normally not matched by `GEOSITE,cn` / `GEOIP,CN`; the fallback `MATCH` sends them to the selected node | Nothing to add; check the node and exit first. If the rule databases are missing, that connection disables domestic split routing and sends traffic to the node except for built-in local/private direct rules (see below). |
+| A GitHub repository, `raw.githubusercontent.com` file or `api.github.com` request that fails | Like any other HTTPS target, it is fetched by DSH | Use `web_fetch` or another DSH tool. If you use the plugin's own subscription download, a Git install command or a separate terminal, verify separately whether it inherits DSH's proxy environment. |
 | A domestic or mixed site that should always go direct, such as `git.example.cn` | The plugin writes a `DIRECT` rule so mihomo dials it directly without the selected node | **Settings → External Network → Direct domains**, or the plugin's `directHosts` configuration. |
 | Domains such as the WorkBuddy endpoints that should not even enter mihomo | A short built-in `NO_PROXY` list lets DSH dial them directly | Included by default; there is no settings-page editor, and existing `NO_PROXY` environment entries are kept and appended to. |
 
@@ -55,7 +55,7 @@ There is **no** "enable GitHub" or "choose which sites to proxy" switch. **After
 
 ### Domestic-direct routing and the direct list
 
-Connecting enables two domestic direct rules by default: `GEOSITE,cn` and `GEOIP,CN`. Your direct list follows them, and `MATCH → selected node` is last. Thus **traffic matched by a direct rule goes `DIRECT`; unmatched traffic (including most overseas sites) goes to the node**. If the databases are unavailable, the connection still starts but split routing is disabled: **all traffic goes to the node**, and the settings page says so. That is not evidence that GitHub failed or needs to be added to the list.
+Connecting enables two domestic direct rules by default: `GEOSITE,cn` and `GEOIP,CN`. Your direct list follows them, and `MATCH → selected node` is last. Thus **traffic matched by a direct rule goes `DIRECT`; unmatched traffic (including most overseas sites) goes to the node**. If the databases are unavailable, the connection still starts but domestic split routing is disabled: **except for built-in local/private direct rules, all traffic goes to the node**, and the settings page says so. That is not evidence that GitHub failed or needs to be added to the list.
 
 On the first download, the plugin fetches the databases from jsDelivr and GitHub at a pinned commit, trying sources in order with a 180-second budget per file; downloads and cached files are checked against the built-in SHA256. Databases do not update automatically. A maintainer updates [`lib/mihomo.js`](lib/mihomo.js) by changing `GEODATA_COMMIT` and `GEODATA_SHA256` together.
 
@@ -92,22 +92,22 @@ dsh plugin --profile desktop add 'git+https://github.com/luchiwanzi/dsh-tunnel.g
 
 npm's `latest` only advances when a new version is published. A Git install follows `main`, **may be ahead of the next npm release**, and fetching GitHub itself needs network access. Prefer a released npm version for production. DSH forwards the command to pnpm inside the profile.
 
-**Upgrading to DSH 0.3:** if the settings page does not show your existing nodes, reopen **Settings → External Network**, paste the subscription URL and click **Save & parse**, or re-import with **Paste YAML**; once nodes appear, select one and connect. DSH 0.3 changed the plugin host, and old state may not have migrated. The project README records verification on DSH 0.3.0-rc.1; the installed DSH read during this documentation audit was 0.3.0-rc.4. If nodes already appear and connect normally, there is nothing to re-import.
+**Upgrading to DSH 0.3:** if the settings page does not show your existing nodes, reopen **Settings → External Network**, paste the subscription URL and click **Save & parse**, or re-import with **Paste YAML**; once nodes appear, select one and connect. DSH 0.3 changed the plugin host, and old state may not have migrated. The project records verification on DSH 0.3.0-rc.1. If nodes already appear and connect normally, there is nothing to re-import.
 
 **Uninstall:** disconnect first, then run the command for the install source. Subscription tokens and node credentials live in the data directory; back up anything you need before uninstalling. The repository contains no personal subscriptions or node credentials.
 
 ```bash
 dsh plugin --profile desktop remove @wanziya/dsh-tunnel
-# If installed from Git, remove it by dependency name:
-dsh plugin --profile desktop remove dsh-tunnel
 ```
+
+If the command says the package is not found, inspect the actual dependency key under `dependencies` in the profile's `package.json` and pass that key to `remove`.
 
 ## Features
 
 - **Import and switch nodes:** Clash / mihomo YAML with an inline `proxies` list, Base64 or plaintext node-link lists, and v2rayN single-node links. YAML `proxies` accepts node types supported by the bundled mihomo, including `ss`, `ssr`, `vmess`, `vless` (including Reality), `trojan`, `hysteria`, `hysteria2`, `tuic`, `snell`, `socks5`, `http`, `wireguard`, `ssh`, `mieru` and `anytls`. URI lists support `ss`, `vmess`, `vless`, `trojan`, `hysteria2`, `tuic`, `socks5`, `http` and similar links. Unsupported entries are skipped with a warning; at most 500 nodes are kept.
 - **Local mihomo orchestration:** generates a rules config and starts mihomo v1.19.33 with a loopback-only HTTP/SOCKS mixed proxy and management API. Subscription proxy groups and rules are not reused; the plugin creates one `select` group.
 - **Connection diagnostics:** the core checks the generated config before startup; a background exit self-check runs after connecting, and **Test exit** is available on demand. **Test all** in the node list measures the local core's TCP handshake to each node, not how fast every website loads.
-- **Domestic direct routing and custom direct entries:** `GEOSITE,cn` / `GEOIP,CN` by default, plus custom domains, IPs and CIDR blocks. Loopback, private and some reserved addresses go direct; see [`buildConfig()`](lib/mihomo.js) for rule order.
+- **Domestic direct routing and custom direct entries:** `GEOSITE,cn` / `GEOIP,CN` by default, plus custom domains, IPs and CIDR blocks. Built-in rules also send localhost, loopback, private ranges and the link-local range (`169.254.0.0/16`) direct; see [`buildConfig()`](lib/mihomo.js) for rule order.
 - **IPv6-only nodes and the IPv6 switch:** before connecting, a proxy server that resolves to IPv6 only is pinned in `hosts`. Literal IPv6 servers and AAAA resolution for ordinary domains are controlled by **Enable IPv6** (off by default, global when enabled).
 - **Auto-connect:** the **Auto-connect** switch below **Test exit** is off by default. When on, DSH automatically connects with the current node on the next start. Only you change the switch; connect, disconnect and failures do not. Startup waits about 1.2 seconds before connecting and skips the attempt when no usable node exists.
 - **Security controls:** nodes with `skip-cert-verify` / `allowInsecure` are hidden by default and can be allowed manually. Subscription credentials are masked in data returned to the front end. System networking is never changed.
@@ -121,7 +121,7 @@ dsh plugin --profile desktop remove dsh-tunnel
 
 ### Agent tool
 
-The tool is `tunnel_connection`. Its only common parameter is `action`; use `url`, `content` or `node` as appropriate:
+The tool is `tunnel_connection`. `action` is required; pass `url`, `content` or `node` as appropriate for the operation:
 
 | `action` | Purpose |
 |---|---|
@@ -167,7 +167,7 @@ The fixed pins defend against a tampered cache or a package whose contents were 
 | Symptom | Check first |
 |---|---|
 | `web_fetch` cannot open GitHub, but the browser can | Confirm DSH is connected and the node works: run **Test exit**, then request `https://api.github.com/repos/luchiwanzi/dsh-tunnel` or `https://raw.githubusercontent.com/luchiwanzi/dsh-tunnel/main/README.md` from DSH. Check whether GitHub or a parent domain was added to the direct list. The DSH process proxy does not automatically cover browsers or standalone terminals. |
-| Domestic sites are slow or domestic services fail | Check whether the settings page says the rule databases are missing and routing fell back to a global proxy. If so, provide the databases or set `DSH_TUNNEL_GEODATA_DIR`; otherwise domestic traffic also goes through the node on that connection. If one service still fails, disconnect and add its exact hostname to the direct list to test. |
+| Domestic sites are slow or domestic services fail | Check whether the settings page says the rule databases are missing and routing fell back to a global proxy. If so, provide the databases or set `DSH_TUNNEL_GEODATA_DIR`; otherwise domestic split routing is disabled on that connection and domestic traffic also goes through the node. If one service still fails, disconnect and add its exact hostname to the direct list to test. |
 | "Connected, but the exit is unreachable / Exit failing" | Read the diagnosis: node reachability, whether IPv6 is needed, or blocked exit-check services. The self-check tests only three IP-echo services, not every website. |
 | Connection times out or startup is slow | The first connection may download about 27 MB of databases; time depends on the mirrors. Check whether the node is region-restricted and whether **Enable IPv6** is needed. Private, local and intranet targets are refused. |
 | Updating the subscription URL fails | URL imports do not reuse the selected node. Confirm that direct access or an already configured DSH proxy can reach the subscription URL, or use **Paste YAML**. URLs with embedded credentials are not accepted, nor are HTTPS-to-HTTP downgrades. |
