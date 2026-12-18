@@ -219,12 +219,14 @@ $env:DSH_TUNNEL_GEODATA_DIR = "D:\my-geodata"   # 启动 DSH 前设置
 | 相对路径 | 用途 |
 |---|---|
 | `~/.dsh/tunnel/state.json` | 订阅地址、解析后的节点、所选节点、配额信息及自动连接开关。 |
-| `~/.dsh/tunnel/config.yaml` | 连接时生成的 mihomo 配置。 |
+| `~/.dsh/tunnel/config.yaml` | 连接时生成的 mihomo 配置；卸载、重载、清空订阅、断开及失败连接都会清理它。 |
 | `~/.dsh/tunnel/GeoSite.dat` | 国内域名路由数据库。首次连接自动下载并校验 SHA256；设置了 `DSH_TUNNEL_GEODATA_DIR` 时改从该目录读取。 |
 | `~/.dsh/tunnel/GeoIP.dat` | IP 归属数据库。同上。 |
 | `~/.dsh/tunnel/mihomo` | 打包内核不可用时下载的备用内核。 |
 
 Linux/macOS 下 `state.json`、`config.yaml` 权限为 `0600`、数据目录为 `0700`；Windows 无 Unix 权限位，安全性依赖用户目录 ACL（默认仅本人可读写）。移除订阅会删除保存的订阅状态。
+
+**请把 `DSH_TUNNEL_DATA_DIR`（以及默认的 `~/.dsh/tunnel/`）视为本插件独占的数据目录。** 启动/重载、清空或删除订阅、断开以及失败的连接都会删除其中固定路径的 `config.yaml`（包括你手动放置的同名文件），因为它可能含节点凭据或旧 API secret。清理只针对这个固定文件，不递归、不按通配符删除，不会动 `state.json`、GeoSite/GeoIP 或内核文件。不要把该目录指向共享目录或其他程序的数据目录；也不需要手工放置 `config.yaml`，配置由插件生成。
 
 升级自 1.1.4 及更早版本时，旧的 `.data/state.json` 会在首次启动时自动复制到新目录（保留原件，可手动删除）。
 
@@ -242,6 +244,8 @@ Linux/macOS 下 `state.json`、`config.yaml` 权限为 `0600`、数据目录为 
 ## 内核与平台
 
 插件通过 [`@pkgship/mihomo`](https://www.npmjs.com/package/@pkgship/mihomo) 使用版本为 `1.19.33` 的 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) 内核。内核按平台分发为独立的 npm 包，安装时由 `@pkgship/mihomo` 自动选择对应的可选依赖：
+
+插件运行在 DSH 宿主内，不单独声明 Node 版本，以所使用的 DSH 的 `engines` 为准（例如 DSH 0.3.0-rc.3 要求 Node.js `^24.22.3 || >=26.13.1`）。连接路径使用了 `AbortSignal.any` 与 `AbortSignal.timeout`；如果绕过 DSH 支持矩阵，在缺少 `AbortSignal.any` 的旧 Node 上加载（如 18.17 之前或 20.0–20.2），连接会失败并提示 `AbortSignal.any is not a function`。请使用 DSH 支持的 Node 版本。
 
 | 平台 | 内核包 |
 |---|---|

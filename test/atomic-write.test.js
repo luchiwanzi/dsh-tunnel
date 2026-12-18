@@ -70,3 +70,24 @@ test('非瞬时错误不重试', async () => {
   );
   assert.equal(calls, 1, 'ENOENT 重试没有意义，必须立刻失败');
 });
+
+test('beforeAttempt 在每次尝试前调用：退避期间过期后不得再发下一次 rename', async () => {
+  const checks = [];
+  let calls = 0;
+  await assert.rejects(
+    () => renameWithRetry('a.tmp', 'a.json', {
+      beforeAttempt: () => {
+        checks.push(1);
+        if (checks.length === 2) throw new Error('插件已重新加载，本次状态写入已作废');
+      },
+      renameImpl: async () => {
+        calls += 1;
+        throw fsError('EPERM', 'EPERM: held');
+      },
+      delay: async () => {},
+    }),
+    /重新加载/,
+  );
+  assert.equal(calls, 1, '钩子拒绝后不能再发起第二次 rename');
+  assert.equal(checks.length, 2, '第一次尝试前和退避后的下一次尝试前都要检查');
+});

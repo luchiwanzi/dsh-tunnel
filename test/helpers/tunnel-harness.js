@@ -39,22 +39,66 @@ export async function boot({
   egress = 'ok',
   // 假内核的节点延迟测试是否通过：false 模拟「节点本身不可达」。
   nodeDelay = true,
+  // 假内核 /proxies/<node>/delay 的响应延迟：把 latency 停在 await 上（R-02/R-08）。
+  nodeDelayMs = 0,
+  // 假内核 /version 的响应延迟：把连接停在 spawn 之后、waitForCore 期间（B3b）。
+  coreApiDelayMs = 0,
+  // 假内核 handle.waitForExit() 的延迟：让旧连接的 stale cleanup 晚于新连接 install。
+  coreWaitForExitMs = 0,
   egressDelayMs = 0,
   // 配置自检（假的 mihomo -t）延迟多久：用来可控地占住 taskQueue，
   // 不再把行为测试押在真实网络对 8.8.8.8:9 的反应上。
   slowCheckMs = 0,
+  // 配置自检返回失败（配合 slowCheckMs 复现旧自检结论跨重载污染新实例）。
+  checkFailure = false,
+  // 假内核 API 的 PUT /proxies/<group>（selectOnCore）延迟多久。
+  selectDelayMs = 0,
+  // 延迟 allocatePorts 的 listen(0) 回调（PR15-06 窗口）。
+  allocatePortsDelayMs = 0,
+  // 让 ensureCore 走下载分支并把 fetch 挂起；到时或 abort 才拒绝（PR15-06）。
+  coreDownloadHangMs = 0,
   // 直接写入 state.json 的原始文本（用于构造 BOM / 损坏状态）。
   rawState = null,
   // 假代理 dispose 的耗时：用于复现「内核退出清理 vs 新连接」竞态（P3-1）。
   proxyDisposeDelayMs = 0,
+  // 假代理 install 的耗时：用于复现「重载落在 installProxy 的 await 期间」（ISSUE-05）。
+  proxyInstallDelayMs = 0,
   // 只延迟 config.yaml 的删除，用于复现 failFromCoreExit 第二个 token 守卫（P3-1）。
   removeConfigDelayMs = 0,
   // 延迟 state.json 临时文件的写入，用于复现 replace 写盘 × 热重载窗口（P2）。
   stateWriteDelayMs = 0,
+  // 逐次延迟 state.json 的临时文件写入（第 1 次、第 2 次…）：让旧写盘慢、新写盘快（Q4）。
+  stateWriteDelays = null,
+  // 让指定序号的 state.json 临时文件写入失败（0 = 第 1 次写入），用于失败并发测试。
+  stateWriteFailAt = null,
+  // 拉长 renameWithRetry 的 20/40ms 退避窗口（R-03 M09），仅测试注入。
+  stateRetryDelayMs = 0,
+  // 延迟 state.json 的 rename（Q3 检查已通过之后），用于命中写盘后复查（A7）。
+  stateRenameDelayMs = 0,
+  // 按 rename 序号（0 起）分别延迟 state.json 的提交。
+  stateRenameDelays = null,
+  // 按 rename 序号注入失败：{ index, code, count }（count 覆盖含重试在内的连续次数）。
+  stateRenameFailures = null,
+  // 延迟 state.json 自身的 chmod（rename 之后、写盘返回之前）。
+  stateChmodDelayMs = 0,
+  // 按 chmod 序号（0 起）分别延迟 state.json 的 chmod。
+  stateChmodDelays = null,
+  // 入口预置一个可控延迟的遗留 proxyDispose，用于覆盖 teardown 后复查（C7）。
+  leftoverProxyDisposeDelayMs = 0,
+  // 模拟宿主在代理 install 返回后立即（第二微任务）卸载：覆盖 R-05 窄窗口。
+  shutdownOnProxyInstall = false,
+  // 假内核 PUT /proxies/<group> 返回 502：用于构造 spawn 后的连接失败（R-07）。
+  selectFail = false,
+  // 让订阅抓取进入「已收到响应头、正文永不结束」的卡住状态（R-11/M12）。
+  subscriptionStall = false,
+  // 把外部 geodata 目录与 DATA_DIR 分开（R-04 外部分支取消测试）。
+  externalGeodata = false,
   // 宿主 Connection API：legacy（requestRejection）或 dsh3（admit + Peer）。
   connectionApi = 'legacy',
-  // WebServer 传入的 Peer 身份：owner 或 viewer（LiveShare 读者）。
+  // WebServer 传入的 Peer 身份：owner 或 viewer。
   connectionPeerKind = 'owner',
+  // 假装运维目录里没有 GeoSite/GeoIP：走 mihomo 的「外部目录缺失」分支（A2）。
+  missingGeodata = false,
 } = {}) {
   seq += 1;
   const dir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-w' + seq + '-'));
@@ -77,13 +121,35 @@ export async function boot({
       fakeCore,
       egress,
       nodeDelay,
+      nodeDelayMs,
+      coreApiDelayMs,
+      coreWaitForExitMs,
       egressDelayMs,
       slowCheckMs,
+      checkFailure,
+      selectDelayMs,
+      allocatePortsDelayMs,
+      coreDownloadHangMs,
       proxyDisposeDelayMs,
+      proxyInstallDelayMs,
       removeConfigDelayMs,
       stateWriteDelayMs,
+      stateWriteDelays,
+      stateWriteFailAt,
+      stateRetryDelayMs,
+      stateRenameDelayMs,
+      stateRenameDelays,
+      stateRenameFailures,
+      stateChmodDelayMs,
+      stateChmodDelays,
+      leftoverProxyDisposeDelayMs,
+      shutdownOnProxyInstall,
+      selectFail,
+      subscriptionStall,
+      externalGeodata,
       connectionApi,
       connectionPeerKind,
+      missingGeodata,
     },
   });
 
@@ -95,8 +161,12 @@ export async function boot({
     const waiter = pending.get(msg.id);
     if (!waiter) return;
     pending.delete(msg.id);
-    if (msg.error) waiter.reject(new Error(msg.error));
-    else waiter.resolve(msg.result);
+    if (msg.error) {
+      const info = typeof msg.error === 'string' ? { message: msg.error } : msg.error;
+      const error = new Error(info.message);
+      if (typeof info.code === 'string') error.code = info.code;
+      waiter.reject(error);
+    } else waiter.resolve(msg.result);
   });
   worker.on('error', (error) => {
     for (const waiter of pending.values()) waiter.reject(error);
@@ -123,7 +193,7 @@ export async function boot({
     worker.postMessage({ id, ...msg });
   });
 
-  const call = (body) => send({ body });
+  const call = (body, timeoutMs = 40000) => send({ body }, timeoutMs);
   /** 走 tools.register 注册的智能体工具（tunnel_connection）。 */
   const tool = (args) => send({ tool: { args } });
   /** 同一 tick 内并发发出多个请求，用于制造真实的队列竞态。 */
@@ -135,10 +205,21 @@ export async function boot({
   const egressCalls = async () => (await send({ type: 'egressCalls' })).count;
   /** 切换出口网络行为：ok / fail / hang / slow-ok / http-502 / fallback。 */
   const setEgressMode = (mode) => send({ type: 'egressMode', mode });
-  /** 让假内核真实退出（走 handle.done → failFromCoreExit）。 */
-  const crashCore = () => send({ type: 'crashCore' });
+  /** 让假内核真实退出（走 handle.done → failFromCoreExit）。可指定第 N 个内核（0 起）。 */
+  const crashCore = (index = null) => send({ type: 'crashCore', index });
+  /** 武装下一次 PUT /proxies/<group>：其响应正常返回给 selectNode 之前触发热重载（M13）。 */
+  const armSelectReload = () => send({ type: 'armSelectReload' });
   /** 假内核的 spawn / terminate 次数：守护热重载不丢内核。 */
   const coreStats = () => send({ type: 'coreStats' });
+  /** 只读运行时探针：断言没有旧流程把 proxyDispose/coreHandle 写回新实例。 */
+  const runtimeProbe = () => send({ type: 'runtimeProbe' });
+  /**
+   * 模拟宿主卸载：调用 ctx.effect 收集到的 disposers（含 shutdown）。
+   * 传入 instance（0 起的 apply 次数）时只调用该实例的 disposers，
+   * 用于模拟旧实例 disposer 晚于新实例 apply 才到达（F4）。
+   */
+  const shutdown = (timeoutMs = 40000, instance = null) =>
+    send({ type: 'shutdown', ...(instance === null ? {} : { instance }) }, timeoutMs);
   const disk = async () => JSON.parse(await readFile(stateFile, 'utf8'));
   const wait = (ms) => send({ type: 'sleep', ms }, ms + 10000);
   // 每轮测试都会 mkdtemp（带两份 1.1MB 占位数据），不清理会留下几十 MB/轮。
@@ -149,5 +230,5 @@ export async function boot({
       .finally(() => { rm(dir, { recursive: true, force: true }).catch(() => {}); });
   };
 
-  return { call, callBatch, tool, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode, crashCore, coreStats };
+  return { call, callBatch, tool, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode, crashCore, armSelectReload, coreStats, runtimeProbe, shutdown };
 }

@@ -326,6 +326,30 @@ test('内核退出：phase=error、connected=false、端口与出口结论全部
   }
 });
 
+test('热重载后旧实例迟到的出口结论不能污染新连接（B1：代号不能归零）', async () => {
+  // 旧探测在重载前已经发出（slow-ok，700ms 后成功）。重载后新连接探测失败；
+  // 若 apply() 把 generation/egressEpoch 归零，新连接会重新撞成同一组代号，
+  // 旧实例迟到的 ok 就会被当成当前连接的结论（假 ok + 错出口 IP）。
+  const t = await boot({ fakeCore: true, egress: 'slow-ok', egressDelayMs: 700 });
+  try {
+    await t.call({ action: 'connect' });
+    await t.wait(100);
+    await t.reapply();
+    await t.setEgressMode('fail');
+    const second = await t.call({ action: 'connect' });
+    assert.equal(second.ok, true, JSON.stringify(second));
+    await waitForState(t, (x) => x.egress?.status === 'failed');
+
+    // 旧探测在此后约 700ms 落定；等它过去。
+    await t.wait(1200);
+    const after = await t.state();
+    assert.equal(after.egress.status, 'failed', '旧实例迟到的 ok 不能覆盖新连接');
+    assert.equal(after.exitIp, null, '旧实例的出口 IP 不能写到新连接上');
+  } finally {
+    t.kill();
+  }
+});
+
 test('选节点写盘失败时，旧节点的出口结论也必须先作废（D3）', async () => {
   const secondNode = {
     name: 'second',
@@ -378,7 +402,6 @@ test('手动测试失败后，迟到的后台成功不能把结论翻回 ok（C3
     assert.equal(after.exitIp, null);
   } finally { t.kill(); }
 });
-
 
 test('内核退出清理与新连接竞态：旧清理不能删新 config 或清空新状态（P3-1）', async () => {
   // failFromCoreExit 在 await proxyDispose()/removeConfig() 期间会让出事件循环。
@@ -439,7 +462,6 @@ test('内核退出清理与新连接接管：旧清理不能把阶段写成 erro
   } finally { t.kill(); }
 });
 
-
 test('手动测试进行中被断开：成功结论不能写进新状态（Q2）', async () => {
   // testEgress 的 current 守卫在 ok 分支是单点（failed 分支还有第二次 epoch
   // 复查）。慢探测期间断开会让 resetEgress() 递增 epoch；若 current 恒真，
@@ -462,4 +484,33 @@ test('手动测试进行中被断开：成功结论不能写进新状态（Q2）
     assert.equal(after.exitIp, null, '断开后不能残留上一轮出口 IP');
     assert.notEqual(after.egress.status, 'ok', '断开后不能把出口结论写回 ok');
   } finally { t.kill(); }
+});
+
+test('热重载后手动出口测试的代号不能归零：旧成功结论不能覆盖新连接（M08）', async () => {
+  // 后台探测同时有 generation 守卫；手动 testEgress 只看 egressEpoch。若 apply()
+  // 把 egressEpoch 归零：旧实例启动后 connect+手动探测的 epoch=2；重载归零后
+  // 新实例 connect+一次手动探测又会推到 epoch=2，旧的成功结论就在新连接
+  // 已经出口失败时被当成当前结论翻回 ok。
+  const t = await boot({ fakeCore: true, egress: 'slow-ok', egressDelayMs: 600 });
+  try {
+    await t.call({ action: 'connect' });
+    const oldManual = t.call({ action: 'test' });
+    await t.wait(100); // 旧手动探测仍在飞
+    await t.setEgressMode('fail');
+    await t.reapply();
+    const second = await t.call({ action: 'connect' });
+    assert.equal(second.ok, true, JSON.stringify(second));
+
+    const failed1 = await t.call({ action: 'test' });
+    assert.equal(failed1.ok, false, '前提：新连接的出口测试失败');
+    await waitForState(t, (x) => x.egress?.status === 'failed');
+
+    await oldManual; // 旧慢探测在此后返回
+    await t.wait(100);
+    const after = await t.state();
+    assert.equal(after.egress.status, 'failed', '旧实例迟到的成功结论不能覆盖新连接的失败（M08）');
+    assert.equal(after.exitIp, null, '新连接不能拿到旧实例的出口 IP');
+  } finally {
+    t.kill();
+  }
 });

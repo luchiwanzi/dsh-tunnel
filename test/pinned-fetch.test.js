@@ -370,14 +370,20 @@ test('an unroutable address is abandoned per-attempt, not at the caller timeout'
     },
     tls: () => { throw new Error('unused') },
   };
+  // 把每次尝试的预算显式调小：默认 3s/次 × 2 个地址会让这条用例在 CI 里
+  // 固定占 6s，而且 Windows runner 上两个同毫秒的定时器（外层 3s 与内层
+  // unref 的 3s）曾出现一次「promise 还在等待但 event loop 已空」的假失败。
+  // dialTimeoutMs 是 pinnedFetchAny 暴露的同一预算参数，用它复现行为即可，
+  // 不必把测试押在默认常量与 3s 的墙上时间上。
+  const dialTimeoutMs = 100;
   const started = Date.now();
   await pinnedFetchAny(
     new URL('http://hang.example/'),
     [{ address: '2001:db8::1', family: 6 }, { address: '1.1.1.1', family: 4 }],
-    { connectors },
+    { connectors, dialTimeoutMs },
   ).catch(() => {});
   // The first address must be abandoned on the per-attempt budget, so the second
   // one is reached well before any caller-level timeout.
   assert.equal(attempts, 2, 'the hanging address must not block the next one');
-  assert.ok(Date.now() - started < 10_000, 'the chain must not wait out a caller timeout');
+  assert.ok(Date.now() - started < 3_000, 'the chain must not wait out a caller timeout');
 });

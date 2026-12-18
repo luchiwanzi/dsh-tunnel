@@ -4,12 +4,32 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+  # 所有 PR 都跑：stacked PR 的 base 是 feat/*，原先只匹配 main 会漏掉 #15/#16/#17。
+  # 仍保留手动入口，便于对任意分支补跑。
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一 PR 连续推送时只保留最新一次运行，避免旧提交占着 Windows 名额。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
-    name: Syntax check & tests
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} · Syntax check, lint & tests
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # 这个插件的 state/config 原子写、rename 重试与内核句柄收尾在 Windows 上
+        # 有独立的失败模式（EPERM/EBUSY 重试、文件占用）；只在 Ubuntu 上跑绿
+        # 不能证明这些路径可用。Windows runner 上真实跑一遍全部行为测试。
+        os: [ubuntu-latest, windows-latest]
+        # 与宿主发布线一致（Node 22），另在本机 Node 24 做过兼容复跑。
+        node: [22]
     steps:
       - uses: actions/checkout@v4
 
@@ -19,7 +39,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
@@ -27,6 +47,8 @@ jobs:
       - name: Syntax check
         # 逐个列 lib/*.js 的写法漏过新增的 lib/atomic-write.js。改成遍历目录：
         # 以后加模块不用再想起来补一行，也不会因为漏列而失去语法检查。
+        # 用 bash 保证这一步在 Windows runner 上也是同一个遍历语义。
+        shell: bash
         run: |
           node --check index.js
           node --check client.js
