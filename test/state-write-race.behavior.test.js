@@ -127,7 +127,6 @@ test('F3 短暂 EBUSY 重试成功后：开关与订阅都成功且三份状态�
     assert.equal(disk.autoConnect, true);
   } finally { t.kill(); }
 });
-
 test('R-03 M09：重载发生在 rename 退避等待内，旧实例不得再发起下一次 rename', async () => {
   const t = await boot({
     nodes: [demoNode],
