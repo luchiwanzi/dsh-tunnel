@@ -106,3 +106,35 @@ test('a body that stalls after the headers is abandoned on the read timeout', as
     server.close();
   }
 });
+
+test('R-11/M12：连接中订阅正文卡住时断开必须按取消结束（不能是原始流错误）', async () => {
+  const { boot, demoNode } = await import('./helpers/tunnel-harness.js');
+  const raw = JSON.stringify({
+    version: 1,
+    subscriptionUrl: 'http://93.184.216.34/sub',
+    nodes: [], selected: '', updatedAt: null, format: 'yaml', warnings: [],
+    userinfo: null, hosts: {}, allowInsecure: false, ipv6: false, directHosts: [], autoConnect: false,
+  });
+  const t = await boot({ fakeCore: true, subscriptionStall: true, rawState: raw });
+  try {
+    const connecting = t.call({ action: 'connect' }, 8_000);
+    const deadline = Date.now() + 5_000;
+    while ((await t.runtimeProbe()).subscriptionStallRequests === 0 && Date.now() < deadline) {
+      await t.wait(20);
+    }
+    assert.ok((await t.runtimeProbe()).subscriptionStallRequests >= 1, '订阅请求必须已进入正文读取');
+    const started = Date.now();
+    const disconnected = await t.call({ action: 'disconnect' }, 3_000);
+    assert.equal(disconnected.ok, true, JSON.stringify(disconnected));
+    const result = await connecting;
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error?.code, 'tunnel-cancelled', JSON.stringify(result));
+    assert.equal(result.error?.message, '连接已取消', '取消必须走 readCapped 的取消分支，不能暴露原始流错误');
+    assert.ok(Date.now() - started < 3_000, '断开取消必须在短时间内返回，不能等 30s 读取超时');
+    const disk = await t.disk();
+    assert.deepEqual(disk.nodes, [], '失败/取消的订阅读取不能写入新节点');
+    assert.equal(demoNode.name, 'demo');
+  } finally {
+    t.kill();
+  }
+});
