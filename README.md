@@ -78,19 +78,37 @@ $env:DSH_TUNNEL_GEODATA_DIR = "D:\my-geodata"   # 在启动 DSH 的同一环境�
 
 ## 安装与升级
 
-**图形界面：** 在 DSH 的插件市场 / 插件管理里搜索并安装 `@wanziya/dsh-tunnel`，来源选 npm 官方源。安装后打开 **设置 → 外网连接**；若入口未出现，刷新或重启 DSH。
+### 方式一：在 DSH 界面「添加插件」（复制包名，不填终端命令）
 
-**命令行：** 把 `<profile>` 换成实际 profile 名，桌面版通常为 `desktop`，命令行版通常为 `web`。下面以 `desktop` 为例：
+打开 **设置 → 插件市场**（或 **插件管理 → 添加插件**），在 **包名或地址** 输入框只填下面这一行，然后确认安装：
+
+```text
+@wanziya/dsh-tunnel
+```
+
+「安装源」保持 **npm 官方源**。**不要**把 `dsh plugin --profile ... add ...` 粘贴到这个输入框，那是终端里的命令；整条命令在这里会被当作包名或地址校验，界面会报「无法识别这个包名或地址」。
+
+如果改用 **GitHub 仓库地址**，输入框里应填仓库 URL，而不是终端用的 `git+https://...` 前缀：
+
+```text
+https://github.com/luchiwanzi/dsh-tunnel
+```
+
+仓库方式需能访问 GitHub；它跟踪 `main`，可能领先于 npm 已发布版本。界面安装完成后，打开 **设置 → 外网连接**；若入口未出现，刷新或重启 DSH。
+
+### 方式二：在终端运行命令
+
+把下面的命令粘贴到 **终端 / PowerShell**，**不要**放进上面的插件输入框。把 `<profile>` 换成实际 profile 名，桌面版通常为 `desktop`，命令行版通常为 `web`。下面以 `desktop` 为例：
 
 ```bash
-# 推荐：从 npm 安装版本明确的发布包
+# 推荐：在终端从 npm 安装已发布的包
 dsh plugin --profile desktop add @wanziya/dsh-tunnel
 
-# 或从 GitHub main 分支安装，需已安装 Git
+# 或在终端从 GitHub main 分支安装，需已安装 Git
 dsh plugin --profile desktop add 'git+https://github.com/luchiwanzi/dsh-tunnel.git'
 ```
 
-npm 的 `latest` 只在发布新版本时推进；Git 安装跟随 `main`，**可能早于下一次 npm 发布**，而且拉取 GitHub 本身也需要网络。生产环境优先使用 npm 版本。命令由 DSH 转发给 profile 内的 pnpm。
+上面的 `git+https://...` 是 **终端命令行** 写法，不是界面输入框的示例。npm 的 `latest` 只在发布新版本时推进；Git 安装跟随 `main`，**可能早于下一次 npm 发布**，而且拉取 GitHub 本身也需要网络。生产环境优先使用 npm 版本。命令由 DSH 转发给 profile 内的 pnpm。
 
 **升级到 DSH 0.3：** 如设置页没有显示原来的节点，重新进入 **设置 → 外网连接**，粘贴订阅链接并点 **保存并解析**，或用 **粘贴 YAML** 重新导入，确认节点出现后选择并连接。DSH 0.3 的插件宿主与旧版不同，旧状态可能没有迁移过来；项目记录该插件已在 DSH 0.3.0-rc.1 验证。若已正常显示并能连接，不必重复导入。
 

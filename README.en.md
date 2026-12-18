@@ -78,19 +78,37 @@ In **Direct domains**, enter an entry and click **Add**; the change applies on t
 
 ## Install and upgrade
 
-**GUI:** search for `@wanziya/dsh-tunnel` in DSH's plugin marketplace / plugin management and install it from the official npm registry. Then open **Settings → External Network**. If the entry does not appear, refresh or restart DSH.
+### Option 1: DSH's "Add plugin" screen (copy the package name, not a terminal command)
 
-**Command line:** replace `<profile>` with your actual profile name — usually `desktop` for the desktop app or `web` for the CLI. The example uses `desktop`:
+Open **Settings → Plugin Marketplace** (or **Plugin Management → Add Plugin**). In the **package name or address** field, enter only this line and confirm the installation:
+
+```text
+@wanziya/dsh-tunnel
+```
+
+Leave **Install source** on **official npm registry**. Do **not** paste `dsh plugin --profile ... add ...` into this field: that is a terminal command, and the screen validates its input as a package name or address, so it reports that it cannot recognize the package name or address.
+
+If you choose a **GitHub repository address** instead, enter the repository URL — not the `git+https://...` prefix used by the CLI:
+
+```text
+https://github.com/luchiwanzi/dsh-tunnel
+```
+
+The repository option needs access to GitHub and follows `main`, which may be ahead of the latest npm release. After installing in the UI, open **Settings → External Network**. If the entry does not appear, refresh or restart DSH.
+
+### Option 2: Run a command in a terminal
+
+Paste the following into a **terminal / PowerShell**, **not** the plugin input field above. Replace `<profile>` with your actual profile name — usually `desktop` for the desktop app or `web` for the CLI. The example uses `desktop`:
 
 ```bash
-# Recommended: a versioned package from npm
+# Recommended: install a published npm package from a terminal
 dsh plugin --profile desktop add @wanziya/dsh-tunnel
 
-# Or track the GitHub main branch (requires Git)
+# Or track the GitHub main branch from a terminal (requires Git)
 dsh plugin --profile desktop add 'git+https://github.com/luchiwanzi/dsh-tunnel.git'
 ```
 
-npm's `latest` only advances when a new version is published. A Git install follows `main`, **may be ahead of the next npm release**, and fetching GitHub itself needs network access. Prefer a released npm version for production. DSH forwards the command to pnpm inside the profile.
+The `git+https://...` form above is **for the terminal**, not an example for the UI input. npm's `latest` only advances when a new version is published. A Git install follows `main`, **may be ahead of the next npm release**, and fetching GitHub itself needs network access. Prefer a released npm version for production. DSH forwards the command to pnpm inside the profile.
 
 **Upgrading to DSH 0.3:** if the settings page does not show your existing nodes, reopen **Settings → External Network**, paste the subscription URL and click **Save & parse**, or re-import with **Paste YAML**; once nodes appear, select one and connect. DSH 0.3 changed the plugin host, and old state may not have migrated. The project records verification on DSH 0.3.0-rc.1. If nodes already appear and connect normally, there is nothing to re-import.
 
