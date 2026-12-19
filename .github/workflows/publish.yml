@@ -147,11 +147,23 @@ jobs:
           cat > release-notes.md <<RELEASE_NOTES
           ## 安装
 
+          ### 方式一：在 DSH 界面「添加插件」
+
+          打开 **设置 → 插件市场**（或 **插件管理 → 添加插件**），在 **包名或地址** 输入框只填下面这一行：
+
+          \`\`\`text
+          $NAME
+          \`\`\`
+
+          「安装源」保持 **npm 官方源**。不要将下面的终端命令粘贴到这个输入框。
+
+          ### 方式二：在终端运行命令
+
           \`\`\`bash
           dsh plugin --profile <profile> add $NAME
           \`\`\`
 
-          或在 DSH 的 **设置 → 插件市场** 中搜索 \`$NAME\`。
+          将 \`<profile>\` 换成实际 profile 名（桌面版通常为 \`desktop\`，命令行版通常为 \`web\`）。命令在终端 / PowerShell 中运行，不是界面输入框的内容。
 
           ## 说明
 
@@ -168,4 +180,3 @@ jobs:
             --notes-file release-notes.md
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
