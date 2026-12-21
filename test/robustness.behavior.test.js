@@ -102,6 +102,17 @@ test('提示文案写盘失败不能中止连接（A4）', async () => {
   } finally { t.kill(); }
 });
 
+test('HTTP 非法 action 被拒绝并返回未知操作（A6）', async () => {
+  const t = await boot({ nodes: [demoNode] });
+  try {
+    const res = await t.call({ action: 'nope' });
+    assert.equal(res.ok, false, '非法 action 必须失败');
+    assert.equal(res.error?.message, '未知操作：nope', '必须明确说明是未知操作');
+    const imported = await t.call({ action: 'import', content: IMPORT_YAML });
+    assert.equal(imported.ok, true, 'import 本来就是支持的 action');
+  } finally { t.kill(); }
+});
+
 
 test('读盘失败的真实原因不能被连接错误覆盖（Q5）', async () => {
   const t = await boot({ nodes: [demoNode] });

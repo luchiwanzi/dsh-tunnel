@@ -126,6 +126,20 @@ test('没有断开时，连接照常执行到内核那一步（不能误伤正�
   } finally { t.kill(); }
 });
 
+test('HTTP connect 没有订阅时必须保留真实原因（ISSUE-01）', async () => {
+  const t = await boot({ nodes: [], autoConnect: false, fakeCore: true });
+  try {
+    const res = await t.call({ action: 'connect' });
+    assert.equal(res.ok, false, '没有订阅时 HTTP connect 必须失败');
+    assert.equal(res.error?.message, '请先在设置中填写订阅链接', '不能被改写成「插件已重新加载」或笼统的内核错误');
+    assert.doesNotMatch(res.error?.message ?? '', /重新加载|作废/);
+    const state = await t.state();
+    assert.equal(state.phase, 'error', '失败后不能卡在 preparing');
+    assert.equal(state.lastError, '请先在设置中填写订阅链接', '真实原因必须落到 lastError');
+    assert.equal(state.connected, false);
+  } finally { t.kill(); }
+});
+
 test('队列被占住时，切换开关依然立即落盘（不能排队）', async () => {
   // 审查实机证据 A：慢订阅占住队列时勾一下开关，1 秒后磁盘仍是旧值。
   // 开关只是偏好写入，不碰运行时，排队只会让它拖在别人后面。
