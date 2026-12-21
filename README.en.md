@@ -129,28 +129,13 @@ If the command says the package is not found, inspect the actual dependency key 
 - **IPv6-only nodes and the IPv6 switch:** before connecting, a proxy server that resolves to IPv6 only is pinned in `hosts`. Literal IPv6 servers and AAAA resolution for ordinary domains are controlled by **Enable IPv6** (off by default, global when enabled).
 - **Auto-connect:** the **Auto-connect** switch below **Test exit** is off by default. When on, DSH automatically connects with the current node on the next start. Only you change the switch; connect, disconnect and failures do not. Startup waits about 1.2 seconds before connecting and skips the attempt when no usable node exists.
 - **Security controls:** nodes with `skip-cert-verify` / `allowInsecure` are hidden by default and can be allowed manually. Subscription credentials are masked in data returned to the front end. System networking is never changed.
-- **Agent tool `tunnel_connection`:** inspect status, import or subscribe to nodes, connect, disconnect, switch nodes and test the exit. See [Agent tool](#agent-tool).
+- **No model tools:** the plugin registers no agent tools, so the tool it previously registered and its definition no longer appear in the model request's `tools` list; proxy operations remain available on the settings page.
 
 ### Pasting configs and auto-connect
 
 - **Subscription URL** accepts HTTP(S) addresses and also a directly pasted single-node URI. A remote subscription response may be at most 6 MB; HTML pages and HTTPS-to-HTTP downgrade redirects are rejected. Subscription fetching is a **separate safe download path, independent of the DSH process proxy**: it is not controlled by `directHosts` or the selected node. If your current network cannot reach the subscription, use **Paste YAML**.
 - **Paste YAML** accepts a complete Clash / mihomo YAML, a Base64 or plaintext URI list, or a single-node link such as `vless://`, `vmess://`, `ss://` or `trojan://`; the content limit is also 6 MB. Disconnect first. After a successful import the raw input is cleared, and only parsed nodes and a restricted `hosts` mapping are kept (only entries pointing at a node `server`). Importing a config clears the old subscription URL; updating later requires another import or a subscription URL. An imported config without a URL can also be removed with **Remove**.
 - **Auto-connect** decides only whether the next start connects; it does not affect the current connection. Startup skips the attempt with no nodes or when all nodes are hidden. A failure leaves the switch on so the next start tries again. State from older versions without this field counts as off. It shares the serial queue with manual operations, so two cores are never started at once.
-
-### Agent tool
-
-The tool is `tunnel_connection`. `action` is required; pass `url`, `content` or `node` as appropriate for the operation:
-
-| `action` | Purpose |
-|---|---|
-| `status` | Inspect the current connection, nodes and error summary. |
-| `subscribe` | Import a subscription from `url`. |
-| `import` | Import Clash YAML or a node list from `content`. |
-| `select` | Select the exact node name in `node`. |
-| `connect` / `disconnect` | Connect the selected node / disconnect to restore direct access. |
-| `test` | Check the exit IP and latency while connected. |
-
-Do not send YAML containing passwords or tokens into a chat; prefer the settings page. The tool does not expose a custom direct list, auto-connect, `corePath` or system-network changes.
 
 ## Data and security
 

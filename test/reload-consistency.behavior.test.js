@@ -1,4 +1,4 @@
-﻿// 复核修订版 PR15-01～06 的行为测试：跨热重载的旧队列任务、代理 env 归属、
+// 复核修订版 PR15-01～06 的行为测试：跨热重载的旧队列任务、代理 env 归属、
 // 同实例 disconnect→connect、旧自检/下载取消、插件独占 DATA_DIR 的 config 清理与其余 await 窗口。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -111,36 +111,6 @@ test('旧队列中的 state 写操作跨重载必须作废，不能污染新实�
       const state = await t.state();
       const disk = await t.disk();
       c.verify(state, disk);
-      await first;
-    } finally { t.kill(); }
-  }
-});
-
-test('旧队列的工具通道写操作跨重载必须作废（PR15-01）', async () => {
-  const cases = [
-    { tool: { action: 'import', content: IMPORT_YAML } },
-    { tool: { action: 'select', node: 'second' } },
-    { tool: { action: 'subscribe', url: 'https://example.test/sub' } },
-  ];
-  for (const c of cases) {
-    const t = await boot({ fakeCore: true, slowCheckMs: 600, nodes: [demoNode, secondNode] });
-    try {
-      const first = t.call({ action: 'connect' });
-      await sleep(100);
-      const pending = t.tool(c.tool);
-      await sleep(80);
-      await t.reapply();
-      let failure = null;
-      try {
-        await pending;
-      } catch (error) {
-        failure = error;
-      }
-      assert.ok(failure, `${c.tool.action}：旧队列工具任务必须作废`);
-      assert.match(failure.message, /重新加载|作废/);
-      const state = await t.state();
-      assert.deepEqual(state.nodes.map((n) => n.name), ['demo', 'second'], `${c.tool.action}：不能改新实例节点`);
-      assert.equal(state.selected, 'demo', `${c.tool.action}：不能改新实例选中节点`);
       await first;
     } finally { t.kill(); }
   }

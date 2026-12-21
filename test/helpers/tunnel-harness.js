@@ -99,6 +99,8 @@ export async function boot({
   connectionPeerKind = 'owner',
   // 假装运维目录里没有 GeoSite/GeoIP：走 mihomo 的「外部目录缺失」分支（A2）。
   missingGeodata = false,
+  // 宿主是否提供 tools 服务：present（默认，记录注册调用）或 absent。
+  hostTools = 'present',
 } = {}) {
   seq += 1;
   const dir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-w' + seq + '-'));
@@ -150,6 +152,7 @@ export async function boot({
       connectionApi,
       connectionPeerKind,
       missingGeodata,
+      hostTools,
     },
   });
 
@@ -194,8 +197,8 @@ export async function boot({
   });
 
   const call = (body, timeoutMs = 40000) => send({ body }, timeoutMs);
-  /** 走 tools.register 注册的智能体工具（tunnel_connection）。 */
-  const tool = (args) => send({ tool: { args } });
+  /** 宿主 tools.register 被调用的次数与工具名（回归锁定：必须为 0）。 */
+  const toolRegistrations = () => send({ type: 'toolRegistrations' });
   /** 同一 tick 内并发发出多个请求，用于制造真实的队列竞态。 */
   const callBatch = (bodies) => send({ batch: bodies }, 60000);
   /** 模拟宿主热重载：在同一个模块实例上再跑一遍 apply()。 */
@@ -230,5 +233,5 @@ export async function boot({
       .finally(() => { rm(dir, { recursive: true, force: true }).catch(() => {}); });
   };
 
-  return { call, callBatch, tool, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode, crashCore, armSelectReload, coreStats, runtimeProbe, shutdown };
+  return { call, callBatch, toolRegistrations, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode, crashCore, armSelectReload, coreStats, runtimeProbe, shutdown };
 }

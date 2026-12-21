@@ -272,14 +272,14 @@ let autoConnectTimer = null;
 let pendingAutoConnect = null;
 let httpProxyPromise;
 let shutdownPromise;
-/** 独立订阅（HTTP / 工具通道）的实例级取消信号；apply / shutdown 时中止旧请求。 */
+/** 独立订阅请求的实例级取消信号；apply / shutdown 时中止旧请求。 */
 let subscribeAbort = new AbortController();
 let hostContext;
 let configuredCorePath = '';
 /** Extra hosts/IPs the user wants pinned to DIRECT, from the plugin config. */
 let configuredDirectHosts = [];
 
-export const inject = ['webServer', 'connection', 'subprocess', 'tools'];
+export const inject = ['webServer', 'connection', 'subprocess'];
 
 export function apply(ctx, config = {}) {
   hostContext = ctx;
@@ -453,99 +453,6 @@ export function apply(ctx, config = {}) {
   ctx.effect(
     () => ctx.webServer.register({ kind: 'exact', path: API_PATH, handler: (req, res, peer) => handleApi(ctx, req, res, peer, instanceEpoch) }),
     'tunnel: management API',
-  );
-
-  ctx.effect(
-    () =>
-      ctx.tools.register({
-        name: 'tunnel_connection',
-        description:
-          'Inspect or control the Harness Tunnel. Use status before acting, subscribe to load a Clash or base64 subscription URL, import to load raw Clash YAML or a base64 node list, connect to route the harness through the selected node, disconnect to restore direct access, select to choose a node, and test to report the current exit IP.',
-        parameters: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            action: {
-              type: 'string',
-              description: 'One of: status, subscribe, import, connect, disconnect, select, test.',
-            },
-            url: {
-              type: 'string',
-              description: 'Subscription URL for the subscribe action.',
-            },
-            content: {
-              type: 'string',
-              description: 'Raw Clash YAML or base64/plain node list for the import action.',
-            },
-            node: {
-              type: 'string',
-              description: 'Exact node name for the select action. Use status to discover names.',
-            },
-          },
-          required: ['action'],
-        },
-        output: {
-          schema: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              ok: { type: 'boolean' },
-              message: { type: 'string' },
-            },
-            required: ['ok', 'message'],
-          },
-          render: (_args, value) => [{ type: 'text', text: value.message }],
-        },
-        timeoutMs: 180_000,
-        isConcurrencySafe: (args) => args?.action === 'status' || args?.action === 'test',
-        async execute(args, exec) {
-          await ready;
-          exec.signal.throwIfAborted();
-          // 工具定义属于注册它的那个实例：重载后旧的工具注册条目不能再对新实例
-          // 执行写操作（PR15-01）。
-          assertInstanceCurrent(instanceEpoch);
-          const action = typeof args?.action === 'string' ? args.action : '';
-          if (action === 'status') return { ok: true, message: statusMessage() };
-          if (action === 'subscribe') {
-            if (typeof args?.url !== 'string' || args.url.trim() === '') throw new Error('subscribe 需要 url 参数');
-            await enqueue(() => updateSubscription(args.url, instanceEpoch, subscribeAbort.signal), instanceEpoch);
-            return { ok: true, message: statusMessage() };
-          }
-          if (action === 'import') {
-            if (typeof args?.content !== 'string' || args.content.trim() === '') throw new Error('import 需要 content 参数');
-            await enqueue(() => importSubscription(args.content, instanceEpoch), instanceEpoch);
-            return { ok: true, message: statusMessage() };
-          }
-          if (action === 'connect') {
-            // 代号必须在**入队这一刻**读走：写成 () => connectInternal(runtime.userDisconnectEpoch)
-            // 会在执行时才取值，那时已经是被 teardown 递增过的新代号，判断永远成立。
-            const epoch = runtime.userDisconnectEpoch;
-            // 与 HTTP dispatch / 自动连接同口径：实例代号也必须在入队时快照并
-            // 随闭包带入；漏传会让 throwIfCancelled 与 catch 的 stale 判定把
-            // undefined 当成另一个实例（ISSUE-01：旧连接越过重载、错误文案被改写）。
-            await enqueue(() => connectInternal(epoch, instanceEpoch), instanceEpoch, '插件已重新加载，本次连接已作废');
-            return { ok: true, message: statusMessage() };
-          }
-          if (action === 'disconnect') {
-            // 取消必须插队：连接最长占队列 6 分钟，排队等它跑完就失去了「立即断开」的意义。
-            await disconnectInternal(instanceEpoch);
-            if (instanceEpoch !== stateEpoch) throw staleOperationError();
-            if (runtime.disposed === true) throw cancelledError('插件已卸载');
-            return { ok: true, message: statusMessage() };
-          }
-          if (action === 'select') {
-            if (typeof args?.node !== 'string' || args.node.trim() === '') throw new Error('select 需要 node 参数');
-            await enqueue(() => selectNode(args.node, instanceEpoch), instanceEpoch);
-            return { ok: true, message: statusMessage() };
-          }
-          if (action === 'test') {
-            const result = await testEgress(instanceEpoch);
-            return { ok: true, message: `出口 IP：${result.ip}（${result.latencyMs} ms）` };
-          }
-          throw new Error('action 必须是 status、subscribe、import、connect、disconnect、select 或 test');
-        },
-      }),
-    'tunnel: agent tool',
   );
 
   ctx.effect(
@@ -1220,35 +1127,6 @@ function publicState() {
   };
 }
 
-function statusMessage() {
-  // 报告的是用户实际能用的节点，不是含隐藏项的总数。
-  const usable = activeNodes();
-  const hiddenNote = countHiddenNodes() > 0 ? `（另有 ${countHiddenNodes()} 个因证书校验被隐藏）` : '';
-  const location = state.selected ? `，当前节点 ${state.selected}` : '';
-  const preview = usable.slice(0, 12).map((node) => node.name).join('、');
-  const more = usable.length > 12 ? ` 等 ${usable.length} 个` : '';
-  const inventory = preview === '' ? '' : `；节点：${preview}${more}`;
-  if (runtime.connected) {
-    const exit = runtime.exitIp ? `，出口 IP ${runtime.exitIp}` : '';
-    // 探测中/分流回退这类「连接成功但有保留」的事实必须进状态行：智能体唯一
-    // 的状态入口就是它，只写状态页的 warnings 等于对 agent 不可见（A2/C6）。
-    const probe = runtime.egress.status === 'checking' ? '，正在检测出口' : '';
-    const caveat = runtime.lastError ? `；${runtime.lastError}` : '';
-    // 出口检测失败时把结论带进状态行：智能体工具与状态页读的是同一份文本，
-    // 只说「已连接」会让一次「绿灯但打不开网页」的连接一直挂着。
-    if (runtime.egress.status === 'failed' && runtime.egress.message !== null) {
-      return `已连接${location}（本地端口 ${runtime.port}），但出口检测失败：${runtime.egress.message}${caveat}${inventory}`;
-    }
-    return `已连接${location}（本地端口 ${runtime.port}${exit}${probe}）${caveat}${inventory}`;
-  }
-  if (runtime.phase === 'error' && runtime.lastError) return `未连接：${runtime.lastError}${inventory}`;
-  return usable.length > 0
-    ? `未连接；已保存 ${usable.length} 个节点${location}${inventory}${hiddenNote}`
-    : state.nodes.length > 0
-      ? `未连接；${countHiddenNodes()} 个节点因证书校验被隐藏（开启「允许不安全节点」可用）`
-      : '未连接；尚未配置订阅';
-}
-
 /** 连接层准入：DSH 0.3 用 connection.admit；旧版本用 requestRejection。 */
 async function connectionRejection(ctx, req) {
   const connection = ctx.connection;
@@ -1439,7 +1317,7 @@ async function dispatch(action, message, instanceEpoch = stateEpoch) {
     return { state: publicState() };
   }
   if (action === 'setIpv6') {
-    // UI 上连接时会禁用这个开关，但工具/API 调用不经过 UI：状态文件说"开了"、
+    // UI 上连接时会禁用这个开关，但 API 调用不经过 UI：状态文件说"开了"、
     // 正在跑的内核却还是关的，是最难查的那种不一致。
     if (runtime.connected) throw new Error('请先断开连接，再修改 IPv6 设置');
     await enqueue(async () => {
@@ -2033,7 +1911,7 @@ async function connectInternal(epoch, instanceEpoch) {
     const warningsAfterCleanup = state.warnings.join('\n');
     if (warningsAfterCleanup !== warningsBefore) {
       // 提示文案只是提示：写不进磁盘不能把整次连接拖失败（A4）。内存里的
-      // warnings 仍然有效，界面/智能体本轮能看到；下次成功写盘会再落盘。
+      // warnings 仍然有效，界面本轮能看到；下次成功写盘会再落盘。
       await saveState({ epoch: instanceEpoch }).catch((error) => {
         const logger = hostContext?.logger;
         if (logger && typeof logger.warn === 'function') logger.warn('tunnel: 连接提示保存失败（不影响连接）：' + errorMessage(error));

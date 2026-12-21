@@ -346,9 +346,8 @@ globalThis.fetch = (input, init) => {
 };
 
 let apiHandler = null;
-// host 注册的工具定义留着：不然「工具路径」这段代码永远没有执行覆盖，
-// dispatch 里同一件事写错会被测试抓住，工具里写错却不会。
-let toolDefinition = null;
+// 回归锁定：宿主仍可提供 tools 服务，插件不得再向它注册任何工具。
+const toolRegistrations = [];
 
 /** 假内核的 HTTP API：只回答 connectInternal 这一步真正要读的几项。 */
 function startFakeCoreApi(configPath) {
@@ -528,6 +527,9 @@ globalThis.__tunnelTriggerShutdown = () => {
     }
   }
 };
+// 大多数用例沿用真实宿主形态（提供 tools 服务并记录注册调用）；hostTools:'absent'
+// 用于验证插件不依赖该服务也能激活。
+const hostToolsMode = String(workerData.hostTools || 'present');
 const ctx = {
   logger: { info: () => {}, warn: () => {}, error: () => {} },
   effect(fn) {
@@ -537,7 +539,9 @@ const ctx = {
     return dispose;
   },
   webServer: { register({ handler }) { apiHandler = handler; return () => {}; } },
-  tools: { register(tool) { toolDefinition = tool; return () => {}; } },
+  ...(hostToolsMode === 'absent'
+    ? {}
+    : { tools: { register(tool) { toolRegistrations.push(tool); return () => {}; } } }),
   connection: (() => {
     const mode = String(workerData.connectionApi);
     const owner = { peer: { principal: { kind: 'owner' } } };
@@ -671,14 +675,15 @@ parentPort.on('message', async (msg) => {
     parentPort.postMessage({ id: msg.id, result: { ok: true } });
     return;
   }
-  // 直接执行 host 注册的智能体工具，走 tools.register 的那条真实代码路径。
-  if (msg.tool) {
-    try {
-      const result = await toolDefinition.execute(msg.tool.args, { signal: { throwIfAborted() {} } });
-      parentPort.postMessage({ id: msg.id, result });
-    } catch (error) {
-      parentPort.postMessage({ id: msg.id, error: failure(error) });
-    }
+  if (msg.type === 'toolRegistrations') {
+    parentPort.postMessage({
+      id: msg.id,
+      result: {
+        count: toolRegistrations.length,
+        names: toolRegistrations.map((tool) => (tool && typeof tool.name === 'string' ? tool.name : null)),
+        hostTools: hostToolsMode,
+      },
+    });
     return;
   }
   if (msg.type === 'egressCalls') {

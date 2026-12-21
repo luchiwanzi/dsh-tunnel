@@ -126,6 +126,20 @@ test('没有断开时，连接照常执行到内核那一步（不能误伤正�
   } finally { t.kill(); }
 });
 
+test('HTTP connect 没有订阅时必须保留真实原因（ISSUE-01）', async () => {
+  const t = await boot({ nodes: [], autoConnect: false, fakeCore: true });
+  try {
+    const res = await t.call({ action: 'connect' });
+    assert.equal(res.ok, false, '没有订阅时 HTTP connect 必须失败');
+    assert.equal(res.error?.message, '请先在设置中填写订阅链接', '不能被改写成「插件已重新加载」或笼统的内核错误');
+    assert.doesNotMatch(res.error?.message ?? '', /重新加载|作废/);
+    const state = await t.state();
+    assert.equal(state.phase, 'error', '失败后不能卡在 preparing');
+    assert.equal(state.lastError, '请先在设置中填写订阅链接', '真实原因必须落到 lastError');
+    assert.equal(state.connected, false);
+  } finally { t.kill(); }
+});
+
 test('队列被占住时，切换开关依然立即落盘（不能排队）', async () => {
   // 审查实机证据 A：慢订阅占住队列时勾一下开关，1 秒后磁盘仍是旧值。
   // 开关只是偏好写入，不碰运行时，排队只会让它拖在别人后面。
@@ -270,32 +284,6 @@ test('删除订阅不会把自动连接开关一起删掉', async () => {
     assert.equal(res.ok, true);
     assert.equal(res.state.subscription.autoConnect, true, '删订阅不等于关掉自动连接');
     assert.equal((await t.disk()).autoConnect, true, '磁盘上也不能丢');
-  } finally { t.kill(); }
-});
-
-test('智能体工具路径的 connect 同样必须在断开后作废', async () => {
-  // dispatch 与 tools.register 的 execute 各写了一遍「入队时取代号」。
-  // 行为测试原来只驱动 HTTP API，工具那一份写错了没有任何用例会发现。
-  const t = await boot({ autoConnect: false, fakeCore: true, slowCheckMs: 900 });
-  try {
-    const first = t.call({ action: 'connect' });
-    await t.wait(150);
-
-    const queued = t.tool({ action: 'connect' });
-    await t.wait(120);
-
-    const disc = await t.call({ action: 'disconnect' });
-    assert.equal(disc.state.phase, 'idle');
-
-    await first;
-    let failure = null;
-    try {
-      await queued;
-    } catch (error) {
-      failure = error;
-    }
-    assert.ok(failure, '排队中的工具连接必须结束');
-    assert.match(failure.message, /取消/, '工具路径也必须以「已取消」结束，而不是继续去拉内核');
   } finally { t.kill(); }
 });
 
@@ -678,7 +666,7 @@ test('state.json 损坏时先备份原文件，再报错（D4：可恢复证据�
 test('已连接时不允许改「允许不安全节点」/直连名单（A1）', async () => {
   // 这两个开关会改变 activeNodes()/config.yaml，但已连接的内核不会重建。
   // 以前不拦：关掉 allowInsecure 会把 state.selected 改成另一个节点，内核仍在
-  // 跑旧节点，exitIp 还是旧结论 —— 状态页与智能体都报出错误事实。
+  // 跑旧节点，exitIp 还是旧结论 —— 状态页必须报出错误事实。
   const bad = { name: 'bad-node', type: 'ss', server: '127.0.0.1', port: 8389, cipher: 'aes-128-gcm', password: 'x', insecure: true };
   const t = await boot({
     nodes: [demoNode, bad],
@@ -1009,121 +997,6 @@ async function waitUntil(t, check, tries = 200, ms = 20) {
   }
   return false;
 }
-
-test('工具通道 connect 在连接中重载后必须作废，不能把新实例连上（ISSUE-01）', async () => {
-  const t = await boot({ autoConnect: false, fakeCore: true, slowCheckMs: 600, egress: 'ok' });
-  try {
-    const pending = t.tool({ action: 'connect' });
-    await t.wait(150);
-    await t.reapply();
-    let failure = null;
-    try {
-      await pending;
-    } catch (error) {
-      failure = error;
-    }
-    assert.ok(failure, '旧实例的工具连接必须失败（修复前会回 ok:true）');
-    assert.equal(failure.message, '插件已重新加载，本次连接已作废', '不能重复拼接作废前缀（M23）');
-    await t.wait(150);
-    const state = await t.state();
-    assert.equal(state.connected, false, '旧工具任务不能把新实例标成已连接');
-    assert.notEqual(state.phase, 'connected');
-    const stats = await t.coreStats();
-    assert.equal(stats.spawns, 0, '旧工具连接越过重载后不能在新实例上拉起内核');
-  } finally { t.kill(); }
-});
-
-test('工具通道 connect 在排队期间重载后必须作废（ISSUE-01）', async () => {
-  const t = await boot({ autoConnect: false, fakeCore: true, slowCheckMs: 600, egress: 'ok' });
-  try {
-    const first = t.call({ action: 'connect' });
-    await t.wait(100);
-    const queued = t.tool({ action: 'connect' });
-    await t.wait(80);
-    await t.reapply();
-    const firstResult = await first;
-    assert.equal(firstResult.ok, false, '旧 HTTP 连接也必须作废');
-    let failure = null;
-    try {
-      await queued;
-    } catch (error) {
-      failure = error;
-    }
-    assert.ok(failure, '排队中的旧工具连接必须作废');
-    assert.match(failure.message, /插件已重新加载/);
-    const state = await t.state();
-    assert.equal(state.connected, false);
-    const stats = await t.coreStats();
-    assert.equal(stats.spawns, 0, '旧工具队列任务不能在重载后偷偷连上新实例');
-  } finally { t.kill(); }
-});
-
-test('工具通道 connect 在内核已 spawn 后重载必须清理自己拉起的句柄（ISSUE-01）', async () => {
-  const t = await boot({ autoConnect: false, fakeCore: true, coreApiDelayMs: 500, egress: 'ok' });
-  try {
-    const pending = t.tool({ action: 'connect' });
-    const spawned = await waitUntil(t, async () => (await t.coreStats()).spawns === 1);
-    assert.equal(spawned, true, '前提：工具连接已经拉起假内核');
-    await t.reapply();
-    await t.crashCore(0);
-    let failure = null;
-    try {
-      await pending;
-    } catch (error) {
-      failure = error;
-    }
-    assert.ok(failure, 'spawn 后重载的旧工具连接必须作废');
-    assert.match(failure.message, /插件已重新加载/);
-    await t.wait(80);
-    const stats = await t.coreStats();
-    assert.equal(stats.spawns, 1, '旧工具流程不能再拉第二个内核');
-    assert.ok(stats.waits >= 1, 'stale 收尾必须等待并清理自己拉起的旧句柄');
-    const state = await t.state();
-    assert.equal(state.connected, false);
-    assert.notEqual(state.phase, 'connected');
-  } finally { t.kill(); }
-});
-
-test('工具通道 connect 的失败文案必须保留真实原因（ISSUE-01）', async () => {
-  const t = await boot({ nodes: [], autoConnect: false, fakeCore: true });
-  try {
-    let failure = null;
-    try {
-      await t.tool({ action: 'connect' });
-    } catch (error) {
-      failure = error;
-    }
-    assert.ok(failure, '没有订阅时工具连接必须失败');
-    assert.equal(failure.message, '请先在设置中填写订阅链接', '不能被改写成「插件已重新加载」（ISSUE-01）');
-    assert.doesNotMatch(failure.message, /重新加载|作废/);
-    const state = await t.state();
-    assert.equal(state.phase, 'error', '失败后不能卡在 preparing');
-    assert.equal(state.lastError, '请先在设置中填写订阅链接', '真实原因必须落到 lastError');
-    assert.equal(state.connected, false);
-  } finally { t.kill(); }
-});
-
-test('工具通道 connect 取消必须保留 tunnel-cancelled 错误码（ISSUE-01）', async () => {
-  const t = await boot({ autoConnect: false, fakeCore: true, slowCheckMs: 600 });
-  try {
-    const pending = t.tool({ action: 'connect' });
-    await t.wait(150);
-    const disc = await t.call({ action: 'disconnect' });
-    assert.equal(disc.ok, true);
-    let failure = null;
-    try {
-      await pending;
-    } catch (error) {
-      failure = error;
-    }
-    assert.ok(failure, '取消后工具连接必须结束');
-    assert.equal(failure.code, 'tunnel-cancelled', '前端依赖这个错误码避免弹红条（ISSUE-01）');
-    assert.equal(failure.message, '连接已取消');
-    const state = await t.state();
-    assert.equal(state.connected, false);
-    assert.equal(state.phase, 'idle');
-  } finally { t.kill(); }
-});
 
 test('延迟 rename 期间重载：旧 state 写盘必须回滚，磁盘与内存一致（ISSUE-02）', async () => {
   const t = await boot({ autoConnect: false, stateRenameDelayMs: 600 });

@@ -1,5 +1,4 @@
-// #16 后端健壮性行为测试：分流回退可见性（A2）、写盘失败回滚（A3/A4）、
-// 工具文案（A6）、出口探测中的状态行（C6）。
+// #16 后端健壮性行为测试：分流回退可见性（A2）、写盘失败回滚（A3/A4）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
@@ -36,7 +35,7 @@ async function restoreStateWritable(t) {
   await rm(t.stateFile, { recursive: true, force: true });
 }
 
-test('缺分流数据库时连接成功，但智能体状态行必须说明已回退（A2）', async () => {
+test('缺分流数据库时连接成功，状态与 warnings 必须说明已回退（A2）', async () => {
   const t = await boot({ fakeCore: true, missingGeodata: true, egress: 'ok' });
   try {
     const res = await t.call({ action: 'connect' });
@@ -47,9 +46,6 @@ test('缺分流数据库时连接成功，但智能体状态行必须说明已�
       state.subscription.warnings.some((item) => item.includes('分流规则数据库不可用')),
       '状态页 warnings 要能定位',
     );
-    const tool = await t.tool({ action: 'status' });
-    assert.equal(tool.ok, true);
-    assert.match(tool.message, /分流未生效|回退/, '智能体唯一状态入口必须能看到分流回退');
   } finally { t.kill(); }
 });
 
@@ -106,31 +102,14 @@ test('提示文案写盘失败不能中止连接（A4）', async () => {
   } finally { t.kill(); }
 });
 
-test('工具非法 action 的提示必须包含 import（A6）', async () => {
+test('HTTP 非法 action 被拒绝并返回未知操作（A6）', async () => {
   const t = await boot({ nodes: [demoNode] });
   try {
-    let error = null;
-    try {
-      await t.tool({ action: 'nope' });
-    } catch (reason) {
-      error = reason;
-    }
-    assert.ok(error !== null, '非法 action 必须失败');
-    assert.match(error.message, /import/, '文案要与工具实际支持的动作集一致');
-    const imported = await t.tool({ action: 'import', content: IMPORT_YAML });
-    assert.equal(imported.ok, true, 'import 本来就是支持的动作');
-  } finally { t.kill(); }
-});
-
-test('出口探测期间智能体状态行必须说明正在检测（C6）', async () => {
-  const t = await boot({ fakeCore: true, egress: 'slow-ok', egressDelayMs: 800 });
-  try {
-    await t.call({ action: 'connect' });
-    const during = await t.tool({ action: 'status' });
-    assert.match(during.message, /正在检测出口/, '探测期间不能只说「已连接」');
-    await waitForState(t, (x) => x.egress?.status === 'ok');
-    const after = await t.tool({ action: 'status' });
-    assert.match(after.message, /出口 IP/, '探测完成后状态行要带出口 IP');
+    const res = await t.call({ action: 'nope' });
+    assert.equal(res.ok, false, '非法 action 必须失败');
+    assert.equal(res.error?.message, '未知操作：nope', '必须明确说明是未知操作');
+    const imported = await t.call({ action: 'import', content: IMPORT_YAML });
+    assert.equal(imported.ok, true, 'import 本来就是支持的 action');
   } finally { t.kill(); }
 });
 
