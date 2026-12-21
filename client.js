@@ -500,9 +500,9 @@ window.__ModuleLoader__.load({
       const egressChecking = connected && egress.status === 'checking';
       useEffect(() => {
         if (snapshot === null) return;
-        // 后端自己变化（agent、崩溃、自动连接）时，旧的「完成」提示可能和
+        // 后端自己变化（崩溃、自动连接）时，旧的「完成」提示可能和
         // 当前状态相反：绿色「已连接」不能挂在「需要处理」旁边（B2）。
-        // 已断开提示在后台/agent 自动进入连接阶段（preparing/downloading/starting）时
+        // 已断开提示在后台自动进入连接阶段（preparing/downloading/starting）时
         // 必须失效，否则旧的「已断开」会与「正在准备…」同屏（R-10）。
         const reconnecting = snapshot.phase === 'preparing' || snapshot.phase === 'downloading' || snapshot.phase === 'starting';
         if ((noticeMeta.kind === 'connected' && snapshot.connected !== true)
@@ -523,7 +523,7 @@ window.__ModuleLoader__.load({
       const backendConnecting = phase === 'preparing' || phase === 'downloading' || phase === 'starting';
 
       useEffect(() => {
-        // 页面必须能发现「后端自己变了」：agent 调用 connect/disconnect、内核崩溃、
+        // 页面必须能发现「后端自己变了」：其他页面调用 connect/disconnect、内核崩溃、
         // 自动连接在 1.2s 延迟窗口内完成 —— 这些都不会改变本组件的 busy，也不能
         // 指望上一份快照里已经出现 preparing。所以始终保留心跳；忙态/探测中加快。
         const fast = busy === 'connect' || busy === 'disconnect' || backendConnecting || egressChecking;

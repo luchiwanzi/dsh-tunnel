@@ -22,11 +22,6 @@ async function connected(t) {
   await waitUntil(async () => (await t.state()).egress?.status === 'ok', '后台出口探测完成');
 }
 
-const toolResult = (t, args) => t.tool(args).then(
-  (res) => ({ ok: true, res }),
-  (error) => ({ ok: false, error: { message: String(error?.message ?? error), code: error?.code } }),
-);
-
 test('R-02：HTTP disconnect 跨重载必须返回 stale，不能返回新实例状态', async () => {
   const t = await boot({ fakeCore: true, egress: 'ok', proxyDisposeDelayMs: 1_000 });
   try {
@@ -42,47 +37,23 @@ test('R-02：HTTP disconnect 跨重载必须返回 stale，不能返回新实例
   } finally { t.kill(); }
 });
 
-test('R-02：工具 disconnect 跨重载必须失败，不能返回新实例状态文案', async () => {
-  const t = await boot({ fakeCore: true, egress: 'ok', proxyDisposeDelayMs: 1_000 });
-  try {
-    await connected(t);
-    const pending = toolResult(t, { action: 'disconnect' });
-    await sleep(120);
-    await t.reapply();
-    const res = await pending;
-    assert.equal(res.ok, false, '工具旧条目必须拒绝');
-    assert.match(res.error?.message ?? '', /插件已重新加载，本次操作已作废/);
-  } finally { t.kill(); }
-});
-
 for (const mode of ['reload', 'shutdown']) {
-  for (const channel of ['http', 'tool']) {
-    test(`R-02：${channel} test 在途${mode === 'reload' ? '重载' : '卸载'}必须${mode === 'reload' ? 'stale' : 'cancelled'}且不返回旧 IP`, async () => {
-      const t = await boot({ fakeCore: true, egress: 'slow-ok', egressDelayMs: 800 });
-      try {
-        await connected(t);
-        const pending = channel === 'http'
-          ? t.call({ action: 'test' }, 15_000)
-          : toolResult(t, { action: 'test' });
-        await sleep(120);
-        if (mode === 'reload') await t.reapply();
-        else await t.shutdown(8_000);
-        const res = await pending;
-        if (channel === 'http') {
-          assert.equal(res.ok, false, JSON.stringify(res));
-          if (mode === 'reload') assert.match(res.error?.message ?? '', /插件已重新加载/);
-          else assert.equal(res.error?.code, 'tunnel-cancelled', JSON.stringify(res));
-          assert.equal(res.ip, undefined, '不能返回旧出口 IP');
-          assert.equal(res.state, undefined, '不能返回新实例/卸载中间态');
-        } else {
-          assert.equal(res.ok, false, '工具旧条目必须拒绝');
-          if (mode === 'reload') assert.match(res.error?.message ?? '', /插件已重新加载/);
-          else assert.equal(res.error?.code, 'tunnel-cancelled', JSON.stringify(res));
-          assert.doesNotMatch(res.error?.message ?? '', /出口 IP/);
-        }
-      } finally { t.kill(); }
-    });
-  }
+  test(`R-02：HTTP test 在途${mode === 'reload' ? '重载' : '卸载'}必须${mode === 'reload' ? 'stale' : 'cancelled'}且不返回旧 IP`, async () => {
+    const t = await boot({ fakeCore: true, egress: 'slow-ok', egressDelayMs: 800 });
+    try {
+      await connected(t);
+      const pending = t.call({ action: 'test' }, 15_000);
+      await sleep(120);
+      if (mode === 'reload') await t.reapply();
+      else await t.shutdown(8_000);
+      const res = await pending;
+      assert.equal(res.ok, false, JSON.stringify(res));
+      if (mode === 'reload') assert.match(res.error?.message ?? '', /插件已重新加载/);
+      else assert.equal(res.error?.code, 'tunnel-cancelled', JSON.stringify(res));
+      assert.equal(res.ip, undefined, '不能返回旧出口 IP');
+      assert.equal(res.state, undefined, '不能返回新实例/卸载中间态');
+    } finally { t.kill(); }
+  });
 }
 
 for (const mode of ['reload', 'shutdown']) {
@@ -136,34 +107,25 @@ test('R-07：没有用户断开时真实连接失败仍必须保留 error/lastEr
   } finally { t.kill(); }
 });
 
-for (const channel of ['http', 'tool']) {
-  test(`R-08：同实例用户断开时在途 ${channel} test 必须取消，不能返回旧 IP`, async () => {
-    const t = await boot({ fakeCore: true, egress: 'slow-ok', egressDelayMs: 800 });
-    try {
-      await connected(t);
-      const pending = channel === 'http'
-        ? t.call({ action: 'test' }, 15_000)
-        : toolResult(t, { action: 'test' });
-      await sleep(120);
-      const disc = await t.call({ action: 'disconnect' }, 15_000);
-      assert.equal(disc.ok, true, JSON.stringify(disc));
-      const res = await pending;
-      if (channel === 'http') {
-        assert.equal(res.ok, false, JSON.stringify(res));
-        assert.equal(res.error?.code, 'tunnel-cancelled', JSON.stringify(res));
-        assert.equal(res.ip, undefined);
-        assert.equal(res.state, undefined);
-      } else {
-        assert.equal(res.ok, false, '工具旧条目不能成功');
-        assert.equal(res.error?.code, 'tunnel-cancelled', JSON.stringify(res));
-      }
-      const final = await t.state();
-      assert.equal(final.phase, 'idle');
-      assert.equal(final.exitIp, null);
-      assert.equal(final.egress.status, 'unknown');
-    } finally { t.kill(); }
-  });
-}
+test('R-08：同实例用户断开时在途 HTTP test 必须取消，不能返回旧 IP', async () => {
+  const t = await boot({ fakeCore: true, egress: 'slow-ok', egressDelayMs: 800 });
+  try {
+    await connected(t);
+    const pending = t.call({ action: 'test' }, 15_000);
+    await sleep(120);
+    const disc = await t.call({ action: 'disconnect' }, 15_000);
+    assert.equal(disc.ok, true, JSON.stringify(disc));
+    const res = await pending;
+    assert.equal(res.ok, false, JSON.stringify(res));
+    assert.equal(res.error?.code, 'tunnel-cancelled', JSON.stringify(res));
+    assert.equal(res.ip, undefined);
+    assert.equal(res.state, undefined);
+    const final = await t.state();
+    assert.equal(final.phase, 'idle');
+    assert.equal(final.exitIp, null);
+    assert.equal(final.egress.status, 'unknown');
+  } finally { t.kill(); }
+});
 
 test('R-08：同实例用户断开时在途 latency 必须取消，不能返回旧节点结果', async () => {
   const nodes = Array.from({ length: 4 }, (_, index) => ({ ...demoNode, name: `lat-${index}` }));

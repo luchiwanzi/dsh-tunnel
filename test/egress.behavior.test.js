@@ -73,13 +73,9 @@ test('已连接但出口不通：连接保持 connected，状态降级为 failed
     assert.equal(s.connected, true);
     assert.equal(s.lastError, null, 'lastError 只属于 error 阶段，不能被出口失败污染');
     assert.match(s.egress.message, /未通过内核延迟测试/, '节点级延迟测试失败时要说清是节点不可达');
-    // A3：message 不再自带「出口检测失败：」前缀，前缀由状态行/界面标题提供；
+    // A3：message 不再自带「出口检测失败：」前缀，前缀由界面标题提供；
     // 否则界面会出现「出口检测未通过: 出口检测失败：…」的重复。
     assert.doesNotMatch(s.egress.message, /^出口检测失败：/, 'message 不应重复界面标题的前缀');
-    const tool = await t.tool({ action: 'status' });
-    assert.equal(tool.ok, true);
-    assert.match(tool.message, /出口检测失败/, '智能体读到的状态行也要带出出口失败');
-    assert.match(tool.message, /已连接/);
   } finally {
     t.kill();
   }
