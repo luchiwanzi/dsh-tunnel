@@ -2,7 +2,7 @@
 
 **为 DeepSeek Harness 提供进程级出站代理：遵循 DSH 代理策略的模型请求、联网工具和 MCP 走你选的节点；国内流量默认直连，其他应用不受影响。**
 
-[![npm](https://img.shields.io/npm/v/@wanziya/dsh-tunnel?label=npm&color=blue)](https://www.npmjs.com/package/@wanziya/dsh-tunnel) [![CI](https://github.com/luchiwanzi/dsh-tunnel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/luchiwanzi/dsh-tunnel/actions/workflows/ci.yml) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6) [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![npm](https://img.shields.io/npm/v/@wanziya/dsh-tunnel?label=npm&color=blue)](https://www.npmjs.com/package/@wanziya/dsh-tunnel) [![CI](https://github.com/luchiwanzi/dsh-tunnel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/luchiwanzi/dsh-tunnel/actions/workflows/ci.yml) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6) ![最近一周](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.npmjs.org%2Fdownloads%2Fpoint%2Flast-week%2F%40wanziya%2Fdsh-tunnel&query=%24.downloads&label=%E6%9C%80%E8%BF%91%E4%B8%80%E5%91%A8&color=orange) ![总共下载](badges/total.svg) [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 **语言 / Language：** 简体中文 · [English](README.en.md)　｜　[Releases](https://github.com/luchiwanzi/dsh-tunnel/releases) · [npm](https://www.npmjs.com/package/@wanziya/dsh-tunnel) · [Issues](https://github.com/luchiwanzi/dsh-tunnel/issues) · 如果它帮到了你，欢迎 [点个 Star ⭐](https://github.com/luchiwanzi/dsh-tunnel)。
 
@@ -191,6 +191,13 @@ pnpm test
 测试命令为 `node --test "test/**/*.test.js"`；CI 在 Linux、Windows 上使用 Node 22 跑语法检查、ESLint 和测试。实现主要位于 [`index.js`](index.js)、[`client.js`](client.js)、[`lib/`](lib) 和 [`test/`](test)。
 
 发布由 `.github/workflows/publish.yml` 在 `main` 推进新版本时执行；npm 包名 `@wanziya/dsh-tunnel`，本地发布需要具有 publish 权限的 npm 账号和令牌。版本号、发布与 GitHub Release 应一起核对。
+
+### 下载量徽章维护
+
+README 顶部的下载量徽章由 `npm-download-badge` 工具生成，数据来自 npm 官方下载统计：
+
+- **最近一周**：shields.io 动态徽章，实时读取 npm `last-week` 接口，自动更新，无需维护。
+- **总共下载**：静态 SVG（`badges/total.svg`；英文版 `badges/en/total.svg`），由本地表格 `downloads-history.csv` 中该包最新一行生成。npm 没有历史总量接口，需要手动更新。在 `npm-download-badge` 工具目录下执行 `node bin/npm-dl-badge.mjs @wanziya/dsh-tunnel --record downloads-history.csv --svg-dir badges --note "手动更新"` 查询并写表、重画中文徽章；再用 `--from-csv downloads-history.csv --svg-dir badges/en --week-label "last week" --total-label "total downloads"` 重画英文徽章，最后提交 `downloads-history.csv` 与 `badges/`。只改表格不重新生成 SVG，徽章数字不会变化。
 
 ## 许可证与致谢
 
