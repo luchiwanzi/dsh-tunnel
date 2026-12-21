@@ -129,7 +129,7 @@ If the command says the package is not found, inspect the actual dependency key 
 - **IPv6-only nodes and the IPv6 switch:** before connecting, a proxy server that resolves to IPv6 only is pinned in `hosts`. Literal IPv6 servers and AAAA resolution for ordinary domains are controlled by **Enable IPv6** (off by default, global when enabled).
 - **Auto-connect:** the **Auto-connect** switch below **Test exit** is off by default. When on, DSH automatically connects with the current node on the next start. Only you change the switch; connect, disconnect and failures do not. Startup waits about 1.2 seconds before connecting and skips the attempt when no usable node exists.
 - **Security controls:** nodes with `skip-cert-verify` / `allowInsecure` are hidden by default and can be allowed manually. Subscription credentials are masked in data returned to the front end. System networking is never changed.
-- **No model tools:** the plugin registers no agent tools, so it adds nothing to each model request; all operations live on the settings page.
+- **No model tools:** the plugin registers no agent tools, so the tool it previously registered and its definition no longer appear in the model request's `tools` list; proxy operations remain available on the settings page.
 
 ### Pasting configs and auto-connect
 
