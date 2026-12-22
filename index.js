@@ -163,7 +163,7 @@ const runtime = {
   proxyDispose: null,
   generation: 0,
   /**
-   * 连接尝试代号：每次 connectInternal 真正开始（通过入口检查后）递增。
+   * 连接尝试代号：每次 connectInternal 真正开始（通过 enqueue 守卫后）递增。
    * 同一实例内 disconnect→connect 会让旧尝试的收尾与新尝试并存；旧尝试的
    * catch/收尾只有在代号仍等于自己时才允许改共享 runtime/phase（PR15-03）。
    */
@@ -419,7 +419,7 @@ export function apply(ctx, config = {}) {
   // 写入的配置删掉（PR15-04 / 方案 A）。
   void removeConfigForCleanup(previousEpoch).catch(() => {});
   // 本实例的代号：ready / 定时器 / 连接 / 探测都带上它，旧实例的迟到任务
-  // 不能对着新实例的 runtime 继续跑（见 connectInternal 的 assertCurrent）。
+  // 不能对着新实例的 runtime 继续跑（见 connectInternal 各 await 之后的实例代号复查）。
   const instanceEpoch = stateEpoch;
   // 新实例还没读过磁盘，写盘守卫要等 loadState 成功之后才放行（见 stateLoaded）。
   stateLoaded = false;
@@ -1221,7 +1221,7 @@ async function handleApi(ctx, req, res, peer, instanceEpoch = stateEpoch) {
 }
 
 async function dispatch(action, message, instanceEpoch = stateEpoch) {
-  assertInstanceCurrent(instanceEpoch);
+  // 实例校验由唯一调用方 handleApi 在进入前同步完成；排队任务由 enqueue 守卫复核。
   if (action === 'state') return { state: publicState() };
   if (action === 'subscribe') {
     // 掩码串是展示用的，拿它去请求只会拿到 401，然后报一句与真相无关的错。
@@ -1270,7 +1270,7 @@ async function dispatch(action, message, instanceEpoch = stateEpoch) {
     // 状态页的名单与内核实际分流不一致。与 setIpv6 一样要求先断开。
     if (runtime.connected) throw new Error('请先断开连接，再修改直连名单');
     await enqueue(async () => {
-      assertInstanceCurrent(instanceEpoch);
+      // 实例代号与 disposed 已由 enqueue 的执行前守卫校验。
       // 入队前的检查可能已经过期：排队期间 connect 可能连上了。
       if (runtime.connected) throw new Error('请先断开连接，再修改直连名单');
       const previous = Array.isArray(state.directHosts) ? state.directHosts : [];
@@ -1287,7 +1287,7 @@ async function dispatch(action, message, instanceEpoch = stateEpoch) {
     // 回退到「内核并未切换到的节点」，出口 IP 还是旧节点的结论（A1）。
     if (runtime.connected) throw new Error('请先断开连接，再修改「允许不安全节点」');
     await enqueue(async () => {
-      assertInstanceCurrent(instanceEpoch);
+      // 实例校验由 enqueue 守卫完成；这里只需复核排队期间是否已连上。
       if (runtime.connected) throw new Error('请先断开连接，再修改「允许不安全节点」');
       const next = message.allowInsecure === true;
       if (next !== state.allowInsecure) {
@@ -1321,8 +1321,7 @@ async function dispatch(action, message, instanceEpoch = stateEpoch) {
     // 正在跑的内核却还是关的，是最难查的那种不一致。
     if (runtime.connected) throw new Error('请先断开连接，再修改 IPv6 设置');
     await enqueue(async () => {
-      assertInstanceCurrent(instanceEpoch);
-      // 排队期间 connect 可能已经完成，入队前的检查这时已经过期。
+      // 实例校验由 enqueue 守卫完成；排队期间 connect 可能已经完成。
       if (runtime.connected) throw new Error('请先断开连接，再修改 IPv6 设置');
       const next = message.ipv6 === true;
       if (next !== state.ipv6) {
@@ -1554,7 +1553,7 @@ async function updateSubscription(rawUrl, instanceEpoch = stateEpoch, signal = u
  * become the source of truth.
  */
 async function importSubscription(rawContent, instanceEpoch = stateEpoch) {
-  assertInstanceCurrent(instanceEpoch);
+  // 只由 enqueue 调度，或从 updateSubscription 的同步段（入口刚校验过）调用。
   if (runtime.connected) throw new Error('请先断开连接，再导入配置');
   const content = String(rawContent ?? '');
   if (content.trim() === '') throw new Error('请粘贴 Clash YAML 或节点列表');
@@ -1605,7 +1604,7 @@ async function applySubscription(result, options, instanceEpoch = stateEpoch) {
 }
 
 async function clearSubscription(instanceEpoch = stateEpoch) {
-  assertInstanceCurrent(instanceEpoch);
+  // 只由 enqueue 调度：实例代号与 disposed 由 enqueue 的执行前守卫校验。
   if (runtime.connected) throw new Error('请先断开连接，再删除订阅');
   const nextState = {
     subscriptionUrl: '',
@@ -1782,12 +1781,10 @@ function scheduleAutoConnect(instanceEpoch) {
  *   回到了 idle，队列一空它又会把内核拉起来。
  */
 async function connectInternal(epoch, instanceEpoch) {
-  if (runtime.disposed) throw cancelledError('插件已卸载');
-  // 入队时快照的实例代号：若任务排队期间发生了热重载（apply 重入），这里
-  // 必须立刻放弃，不能等到函数体内再读 stateEpoch 而把旧任务认成新实例（P2）。
-  if (instanceEpoch !== stateEpoch) {
-    throw new Error('插件已重新加载，本次连接已作废');
-  }
+  // 两个调用点都先经过 enqueue：它在任务真正开跑前用本次连接的 staleMessage
+  // 校验实例代号（'插件已重新加载，本次连接已作废'），并在实例已卸载时抛
+  // cancelledError('插件已卸载')。因此这里不再重复同一段同步检查；
+  // 等待收尾、下载、自检等 await 之后的复查仍保留在下面。
   // 读盘失败时 state 是空的：再往下走会把「读取本地状态失败」覆盖成
   // 「请先填写订阅链接」，把真实排障线索抹掉（Q5）。
   if (!stateLoaded) throw new Error(STATE_NOT_LOADED_MESSAGE);
@@ -1812,9 +1809,9 @@ async function connectInternal(epoch, instanceEpoch) {
   // teardown 期间用户可能点了断开：入队时的代号已经过期，不能继续连（C7）。
   if (typeof epoch === 'number' && epoch !== runtime.userDisconnectEpoch) throw cancelledError();
 
-  // 本流程属于哪个插件实例由调用方在入队时快照（上面的入口检查已挡住排队期间
-  // 的重载）。热重载（apply 重入）后 stateEpoch 变化：旧实例的连接不能继续往
-  // 新实例的 runtime/state 上写，所有 await 之后都要复查一次。
+  // 本流程属于哪个插件实例由调用方在入队时快照（enqueue 的执行前守卫已挡住
+  // 排队期间的重载）。热重载（apply 重入）后 stateEpoch 变化：旧实例的连接
+  // 不能继续往新实例的 runtime/state 上写，所有 await 之后都要复查一次。
   // 自己拉起的资源先记在局部：stale 收尾时只能清自己，不能碰新实例。
   const configToken = { epoch: instanceEpoch, stopEpoch: epoch };
   let localHandle = null;
@@ -2375,7 +2372,7 @@ async function failFromCoreExit(generation, detail) {
 }
 
 async function selectNode(name, instanceEpoch = stateEpoch, signal = undefined) {
-  assertInstanceCurrent(instanceEpoch);
+  // 只由 enqueue 调度：入口校验由 enqueue 守卫完成；await 之后的复查保留在下方。
   const node = activeNodes().find((candidate) => candidate.name === name);
   if (node === undefined) {
     const hidden = state.nodes.find((candidate) => candidate.name === name);
