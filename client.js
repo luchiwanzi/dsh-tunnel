@@ -418,6 +418,70 @@ window.__ModuleLoader__.load({
       return new Date(value * 1000).toLocaleDateString();
     }
 
+    const CONNECTING_PHASES = ['preparing', 'downloading', 'starting'];
+    const BUSY_PHASES = [...CONNECTING_PHASES, 'stopping'];
+
+    /** 根据连接阶段与出口探测结果决定状态色调。 */
+    function connectionTone(phase, connected, egressFailed) {
+      if (connected) return egressFailed ? 'warn' : 'on';
+      if (phase === 'error') return 'error';
+      if (BUSY_PHASES.includes(phase)) return 'busy';
+      return 'off';
+    }
+
+    /** 当前连接状态的主文案。 */
+    function connectionStatus(phase, connected, egressFailed, firstRun, t) {
+      if (connected) return t(egressFailed ? 'statusConnectedDegraded' : 'statusConnected');
+      if (phase === 'error') return t('statusError');
+      if (phase === 'downloading') return t('statusDownloading');
+      if (phase === 'preparing') return t(firstRun ? 'statusPreparingFirst' : 'statusPreparing');
+      if (phase === 'starting') return t(firstRun ? 'statusStartingFirst' : 'statusStarting');
+      if (phase === 'stopping') return t('statusStopping');
+      return t('statusIdle');
+    }
+
+    /** 右上角徽标文案。 */
+    function connectionBadge(phase, connected, egressFailed, tone, t) {
+      if (connected) return t(egressFailed ? 'badgeEgressFailed' : 'badgeOn');
+      if (phase === 'error') return t('badgeError');
+      if (tone === 'busy') return t('badgeBusy');
+      return t('badgeOff');
+    }
+
+    /** 状态行下方的说明：已连接时解释出口/代理状态，否则给出下一步提示或错误。 */
+    function connectionDetail(phase, connected, egressFailed, lastError, hasNodes, t) {
+      if (connected) return t(egressFailed ? 'egressHint' : 'proxyHint');
+      if (phase === 'error' && lastError) return lastError;
+      if (!hasNodes) return t('startHint');
+      return t('directHint');
+    }
+
+    /**
+     * 流量用量文案。只有服务端明确给了 total（含 0=不限量）才能断言配额；
+     * 少一个字段就说「不限量」等于替服务端做计费承诺（B4）。
+     */
+    function trafficSummary(userinfo, t) {
+      if (!userinfo) return t('unknown');
+      const used = formatBytes((userinfo.upload || 0) + (userinfo.download || 0));
+      if (!Object.prototype.hasOwnProperty.call(userinfo, 'total')) return `${used} / ${t('unknown')}`;
+      if (Number.isFinite(userinfo.total) && userinfo.total > 0) return `${used} / ${formatBytes(userinfo.total)}`;
+      return `${used} / ${t('unlimited')}`;
+    }
+
+    /** 节点延迟的配色分档。 */
+    function delayClass(value) {
+      if (!Number.isFinite(value)) return '';
+      if (value < 350) return 'good';
+      if (value < 900) return 'warn';
+      return 'bad';
+    }
+
+    /** 节点延迟的展示文本。 */
+    function formatDelay(value) {
+      if (!Number.isFinite(value)) return '—';
+      return `${value} ms`;
+    }
+
     function ToneIcon() {
       return h(
         'svg',
@@ -433,6 +497,580 @@ window.__ModuleLoader__.load({
         { className: 'dshtunnel-fact' },
         h('div', { className: 'dshtunnel-fact-label' }, label),
         h('div', { className: 'dshtunnel-fact-value', title: value }, value),
+      );
+    }
+
+    function PageHeader({ t, tone, badge }) {
+      return h(
+        'div',
+        { className: 'dshtunnel-head' },
+        h('div', { className: 'dshtunnel-mark' }, h(ToneIcon)),
+        h(
+          'div',
+          { className: 'dshtunnel-head-copy' },
+          h('h1', { className: 'dshtunnel-title' }, t('title')),
+          h('p', { className: 'dshtunnel-subtitle' }, t('subtitle')),
+        ),
+        h('span', { className: `dshtunnel-badge ${tone}` }, h('span', { className: 'dshtunnel-dot' }), badge),
+      );
+    }
+
+    function ConnectionCard({
+      t,
+      snapshot,
+      connected,
+      tone,
+      status,
+      detail,
+      busy,
+      backendConnecting,
+      working,
+      nodeCount,
+      onDisconnect,
+      onConnect,
+      onTestExit,
+      onToggleAutoConnect,
+    }) {
+      const actions = [];
+      // 自动连接进行中 connected 还是 false、busy 也是空的，但后端已经
+      // 支持取消（disconnect 会递增断开代号，随时能中止这次连接）。
+      // 这里不给「取消」入口，用户就只能再点一次「连接」去排队等它跑完。
+      if (connected || busy === 'connect' || backendConnecting) {
+        const label = busy === 'disconnect'
+          ? t('stopping')
+          : busy === 'connect' || backendConnecting
+            ? t('cancel')
+            : t('disconnect');
+        actions.push(h(
+          'button',
+          {
+            key: 'primary-action',
+            type: 'button',
+            className: 'dshtunnel-btn danger',
+            disabled: false,
+            onClick: onDisconnect,
+          },
+          label,
+        ));
+      } else {
+        actions.push(h(
+          'button',
+          {
+            key: 'primary-action',
+            type: 'button',
+            className: 'dshtunnel-btn primary',
+            disabled: working || nodeCount === 0,
+            onClick: onConnect,
+          },
+          busy === 'connect' ? t('connecting') : t('connect'),
+        ));
+      }
+      actions.push(h(
+        'button',
+        {
+          key: 'test',
+          type: 'button',
+          className: 'dshtunnel-btn',
+          disabled: working || !connected,
+          onClick: onTestExit,
+        },
+        busy === 'test' ? t('testingExit') : t('testExit'),
+      ));
+      // 自动连接开关：只由用户手动控制，连接/断开都不会改写它。
+      // 放在测试出口下面，因为它是「要不要连」这件事，不是订阅配置。
+      actions.push(h(
+        'label',
+        {
+          className: 'dshtunnel-autoconnect',
+          key: 'auto-connect',
+          title: t('autoConnectHint'),
+        },
+        h('input', {
+          type: 'checkbox',
+          checked: snapshot.subscription.autoConnect === true,
+          // 没有可用节点时后端 scheduleAutoConnect 会直接跳过；但已经勾上
+          // 的用户必须还能关掉（否则删订阅后 autoConnect=true 会变成
+          // 勾着且点不动的死开关）。只有「关着且无节点」才禁用。
+          disabled: working
+            || ((snapshot.subscription.nodeCount ?? 0) === 0 && snapshot.subscription.autoConnect !== true),
+          onChange: (event) => onToggleAutoConnect(event.target.checked),
+          'aria-label': t('autoConnect'),
+        }),
+        h('span', { className: 'dshtunnel-autoconnect-label' }, t('autoConnect')),
+      ));
+
+      return h(
+        'section',
+        { className: 'dshtunnel-card dshtunnel-hero' },
+        h(
+          'div',
+          { className: 'dshtunnel-hero-copy' },
+          h('div', { className: 'dshtunnel-eyebrow' }, t('connection')),
+          h(
+            'div',
+            { className: 'dshtunnel-hero-line', role: 'status', 'aria-live': 'polite' },
+            h('span', { className: `dshtunnel-orb ${tone}` }),
+            status,
+          ),
+          h('p', { className: 'dshtunnel-muted' }, detail),
+          h(
+            'div',
+            { className: 'dshtunnel-facts' },
+            h(Fact, {
+              key: 'endpoint',
+              label: t('endpoint'),
+              value: connected && snapshot.port ? `127.0.0.1:${snapshot.port}` : '—',
+            }),
+            h(Fact, { key: 'exit', label: t('exitIp'), value: snapshot.exitIp || '—' }),
+            h(Fact, { key: 'core', label: t('coreVersion'), value: snapshot.coreVersion || '—' }),
+          ),
+        ),
+        h('div', { className: 'dshtunnel-hero-actions' }, ...actions),
+        // 说明文字放在整张卡片底部、横跨整行：塞进上面那列会把按钮一起
+        // 撑宽（列宽由最宽的子元素决定），用户看到的就是两个巨大的按钮。
+        h('p', { className: 'dshtunnel-autoconnect-note' }, t('autoConnectNote')),
+      );
+    }
+
+    function Alerts({
+      t,
+      error,
+      notice,
+      egress,
+      egressFailed,
+      dismissedEgress,
+      onDismissEgress,
+      onDismissError,
+      onDismissNotice,
+    }) {
+      return [
+        // 已连接但出口检测失败：连接状态保留（内核确实起来了），但必须让用户
+        // 看到「流量可能出不去」。自动连接场景下用户不在设置页，这条提示是
+        // 他打开设置页后唯一能发现「绿灯但打不开网页」的地方。
+        // 允许关闭：文案本身就说「可忽略本提示」，不能给一个关不掉、又必然
+        // 无法通过「测试出口」消除的黄条。
+        egressFailed && dismissedEgress !== (egress.message ?? '')
+          ? h(
+              'div',
+              { className: 'dshtunnel-alert warn', key: 'egress', role: 'status', 'aria-live': 'polite' },
+              h('span', null, h('b', null, `${t('egressWarningTitle')}: `), egress.message),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  onClick: () => onDismissEgress(egress.message ?? ''),
+                  'aria-label': t('dismiss'),
+                },
+                '×',
+              ),
+            )
+          : null,
+        error
+          ? h(
+              'div',
+              { className: 'dshtunnel-alert error', key: 'error', role: 'alert' },
+              h('span', null, h('b', null, `${t('errorTitle')}: `), error),
+              h('button', { type: 'button', onClick: onDismissError, 'aria-label': t('dismiss') }, '×'),
+            )
+          : null,
+        notice
+          ? h(
+              'div',
+              { className: 'dshtunnel-alert notice', key: 'notice', role: 'status', 'aria-live': 'polite' },
+              h('span', null, h('b', null, `${t('noticeTitle')}: `), notice),
+              h('button', { type: 'button', onClick: onDismissNotice, 'aria-label': t('dismiss') }, '×'),
+            )
+          : null,
+      ];
+    }
+
+    function SubscriptionCard({
+      t,
+      snapshot,
+      inputMode,
+      urlDraft,
+      yamlDraft,
+      busy,
+      working,
+      connected,
+      userinfo,
+      traffic,
+      onModeChange,
+      onUrlDraftChange,
+      onYamlDraftChange,
+      onSaveSubscription,
+      onImportYaml,
+      onClearSubscription,
+      onToggleAllowInsecure,
+      onToggleIpv6,
+    }) {
+      return h(
+        'section',
+        { className: 'dshtunnel-card' },
+        h(
+          'div',
+          { className: 'dshtunnel-card-head' },
+          h(
+            'div',
+            null,
+            h('h2', null, t('subscriptionTitle')),
+            h('p', null, t(inputMode === 'yaml' ? 'yamlHint' : 'subscriptionHint')),
+          ),
+        ),
+        h(
+          'div',
+          { style: { display: 'flex', gap: 8, marginBottom: 12 } },
+          ...['url', 'yaml'].map((mode) => h('button', {
+            key: mode,
+            type: 'button',
+            'aria-pressed': inputMode === mode,
+            className: `dshtunnel-btn${inputMode === mode ? ' primary' : ''}`,
+            disabled: working,
+            onClick: () => onModeChange(mode),
+          }, t(mode === 'yaml' ? 'yamlMode' : 'urlMode'))),
+        ),
+        inputMode === 'yaml' ? h(
+          'div',
+          null,
+          h('textarea', {
+            className: 'dshtunnel-input',
+            rows: 12,
+            style: { width: '100%', height: 240, padding: 12, resize: 'vertical', fontFamily: 'monospace' },
+            'aria-label': t('yamlMode'),
+            placeholder: t('yamlPlaceholder'),
+            spellCheck: false,
+            autoComplete: 'off',
+            value: yamlDraft,
+            disabled: connected || working,
+            onChange: (event) => onYamlDraftChange(event.target.value),
+          }),
+          h('p', { className: 'dshtunnel-muted' }, t('yamlPrivacy')),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dshtunnel-btn primary',
+              style: { marginTop: 10 },
+              disabled: connected || working || !yamlDraft.trim(),
+              onClick: onImportYaml,
+            },
+            t(busy === 'import' ? 'importing' : 'importYaml'),
+          ),
+        ) : h(
+          'div',
+          { className: 'dshtunnel-inputrow' },
+          h('input', {
+            className: 'dshtunnel-input',
+            type: 'url',
+            inputMode: 'url',
+            'aria-label': t('subscriptionUrlLabel'),
+            autoComplete: 'off',
+            spellCheck: false,
+            // 输入框现在是空的，用户需要知道订阅其实已经保存了。
+            placeholder: snapshot?.subscription?.hasSubscription
+              ? `${t('subscriptionSavedHint')} ${snapshot.subscription.url}`
+              : t('subscriptionPlaceholder'),
+            value: urlDraft,
+            disabled: connected || working,
+            onChange: (event) => onUrlDraftChange(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') onSaveSubscription();
+            },
+          }),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dshtunnel-btn primary',
+              disabled: connected || working || urlDraft.trim() === '',
+              onClick: onSaveSubscription,
+            },
+            busy === 'subscribe' ? t('updating') : t('saveSubscription'),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dshtunnel-meta' },
+          h('span', null, h('b', null, String(snapshot.subscription.nodeCount)), ` ${t('nodes')}`),
+          snapshot.subscription.updatedAt
+            ? h('span', null, `${t('updatedAt')} `, h('b', null, formatDate(snapshot.subscription.updatedAt)))
+            : null,
+          userinfo?.expire ? h('span', null, `${t('expiresAt')} `, h('b', null, formatExpiry(userinfo.expire))) : null,
+          h('span', null, `${t('traffic')} `, h('b', null, traffic)),
+          snapshot.subscription.nodeCount > 0 && !connected
+            ? h(
+                'button',
+                { type: 'button', className: 'dshtunnel-btn link', disabled: working, onClick: onClearSubscription },
+                t('clearSubscription'),
+              )
+            : null,
+        ),
+        h(
+          'div',
+          { className: 'dshtunnel-meta dshtunnel-allowinsecure' },
+          h(
+            'label',
+            { className: 'dshtunnel-switch' },
+            h('input', {
+              type: 'checkbox',
+              checked: snapshot.subscription.allowInsecure === true,
+              disabled: connected || working,
+              onChange: (event) => onToggleAllowInsecure(event.target.checked),
+            }),
+            h('span', { className: 'dshtunnel-switch-label' }, t('allowInsecure')),
+          ),
+          h('span', { className: 'dshtunnel-muted' }, t('allowInsecureHint')),
+        ),
+        // IPv6 是全局开关：打开后普通域名的 AAAA 解析也会启用。让用户自己
+        // 决定，而不是由订阅里是否存在 IPv6 节点替他决定。
+        h(
+          'div',
+          { className: 'dshtunnel-meta dshtunnel-ipv6' },
+          h(
+            'label',
+            { className: 'dshtunnel-switch' },
+            h('input', {
+              type: 'checkbox',
+              checked: snapshot.subscription.ipv6 === true,
+              disabled: connected || working,
+              onChange: (event) => onToggleIpv6(event.target.checked),
+            }),
+            h('span', { className: 'dshtunnel-switch-label' }, t('ipv6')),
+          ),
+          h('span', { className: 'dshtunnel-muted' }, t('ipv6Hint')),
+        ),
+        snapshot.subscription.warnings?.length
+          ? h(
+              'div',
+              { className: 'dshtunnel-warn' },
+              snapshot.subscription.warnings.map((warning) => h('div', { key: warning }, warning)),
+            )
+          : null,
+        !snapshot.coreAvailable
+          ? h('div', { className: 'dshtunnel-meta' }, h('span', null, t('firstRunNote')))
+          : null,
+        // coreAvailable 只说明文件在。校验失败 / 自定义内核未校验这两种情况
+        // 必须显式说明，否则「文件存在」会被读成「内核可用」，而真正的原因
+        // （校验没过）要等用户点连接才以一条报错出现。
+        snapshot.coreVerified === false
+          ? h(
+              'div',
+              { className: 'dshtunnel-warn', key: 'core-verify-failed' },
+              h('span', null, t('coreVerifyFailed')),
+            )
+          : snapshot.coreVerified === null && snapshot.coreCustom === true
+            ? h(
+                'div',
+                { className: 'dshtunnel-meta', key: 'core-unverified' },
+                h('span', null, t('coreUnverified')),
+              )
+            : snapshot.coreVerified === true
+              ? h(
+                  'div',
+                  { className: 'dshtunnel-meta', key: 'core-verified' },
+                  h('span', null, t('coreVerifiedNote')),
+                )
+              : null,
+      );
+    }
+
+    function NodesCard({
+      t,
+      snapshot,
+      nodes,
+      visibleNodes,
+      connected,
+      working,
+      busy,
+      filter,
+      delays,
+      onFilterChange,
+      onSelectNode,
+      onLatencyAll,
+      onLatencyOne,
+    }) {
+      return h(
+        'section',
+        { className: 'dshtunnel-card' },
+        h(
+          'div',
+          { className: 'dshtunnel-card-head' },
+          h('div', null, h('h2', null, t('nodeTitle')), h('p', null, t('nodeHint'))),
+          nodes.length > 0
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dshtunnel-btn',
+                  disabled: working || !connected,
+                  onClick: onLatencyAll,
+                },
+                busy === 'latency:all' ? t('testing') : t('testAll'),
+              )
+            : null,
+        ),
+        nodes.length === 0
+          ? h(
+              'div',
+              { className: 'dshtunnel-empty' },
+              h('strong', null, t('noNodes')),
+              h('p', null, t('noNodesHint')),
+              h(
+                'div',
+                { className: 'dshtunnel-steps' },
+                [t('firstStep'), t('secondStep'), t('thirdStep')].map((label, index) =>
+                  h('span', { className: 'dshtunnel-step', key: label }, h('i', null, String(index + 1)), label),
+                ),
+              ),
+            )
+          : h(
+              'div',
+              null,
+              h('input', {
+                className: 'dshtunnel-input',
+                type: 'search',
+                placeholder: t('searchPlaceholder'),
+                value: filter,
+                onChange: (event) => onFilterChange(event.target.value),
+                'aria-label': t('searchPlaceholder'),
+              }),
+              h(
+                'div',
+                { className: 'dshtunnel-list' },
+                visibleNodes.length === 0
+                  ? h('p', { className: 'dshtunnel-muted' }, t('filterEmpty'))
+                  : visibleNodes.map((node) =>
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        key: node.name,
+                        className: [
+                          'dshtunnel-node',
+                          node.name === snapshot.selected ? 'selected' : '',
+                          node.hidden ? 'hidden' : '',
+                        ].filter(Boolean).join(' '),
+                        disabled: working || node.hidden === true,
+                        onClick: () => onSelectNode(node),
+                        onDoubleClick: () => onLatencyOne(node),
+                        title: node.hidden ? t('nodeHidden') : `${node.name} — ${t('selectNode')}`,
+                        'aria-pressed': node.name === snapshot.selected,
+                      },
+                      h('span', { className: 'dshtunnel-radio' }),
+                      h('span', { className: 'dshtunnel-node-name' }, node.name),
+                      h('span', { className: 'dshtunnel-type' }, node.type),
+                      node.insecure
+                        ? h('span', { className: 'dshtunnel-insecure', title: t('insecureNode') }, '!')
+                        : null,
+                      h(
+                        'span',
+                        { className: `dshtunnel-delay ${delayClass(delays[node.name])}` },
+                        busy === `latency:${node.name}` ? '…' : formatDelay(delays[node.name]),
+                      ),
+                    ),
+                  ),
+              ),
+            ),
+      );
+    }
+
+    function DirectHostsCard({
+      t,
+      snapshot,
+      directDraft,
+      connected,
+      working,
+      busy,
+      onDirectDraftChange,
+      onAddDirectHost,
+      onRemoveDirectHost,
+    }) {
+      return h(
+        'section',
+        { className: 'dshtunnel-card' },
+        h(
+          'div',
+          { className: 'dshtunnel-card-head' },
+          h(
+            'div',
+            null,
+            h('h2', null, t('directListTitle')),
+            h('p', null, t('directListHint')),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dshtunnel-inputrow' },
+          h('input', {
+            className: 'dshtunnel-input',
+            type: 'text',
+            autoComplete: 'off',
+            spellCheck: false,
+            'aria-label': t('directHostLabel'),
+            placeholder: t('directPlaceholder'),
+            value: directDraft,
+            disabled: connected || working,
+            onChange: (event) => onDirectDraftChange(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') onAddDirectHost();
+            },
+          }),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dshtunnel-btn primary',
+              disabled: connected || working || directDraft.trim() === '',
+              onClick: onAddDirectHost,
+            },
+            busy === 'direct' ? t('updating') : t('directAdd'),
+          ),
+        ),
+        (snapshot.directHosts ?? []).length === 0
+          ? h('p', { className: 'dshtunnel-muted' }, t('directEmpty'))
+          : h(
+              'div',
+              { className: 'dshtunnel-meta dshtunnel-directlist' },
+              ...(snapshot.directHosts ?? []).map((entry) =>
+                h(
+                  'span',
+                  { className: 'dshtunnel-step', key: entry },
+                  h('code', null, entry),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dshtunnel-btn link',
+                      disabled: connected || working,
+                      onClick: () => onRemoveDirectHost(entry),
+                      'aria-label': t('directRemove'),
+                    },
+                    '×',
+                  ),
+                ),
+              ),
+            ),
+        h('p', { className: 'dshtunnel-muted' }, t('directNote')),
+      );
+    }
+
+    function ScopeFooter({ t }) {
+      return h(
+        'div',
+        { className: 'dshtunnel-scope' },
+        h(
+          'svg',
+          { width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
+          h('path', { d: 'M12 3.5 5.5 6v5.4c0 4.1 2.7 7.7 6.5 9.1 3.8-1.4 6.5-5 6.5-9.1V6L12 3.5Z', stroke: 'var(--dsw-alias-label-secondary)', strokeWidth: 1.6, strokeLinejoin: 'round' }),
+          h('path', { d: 'm9.2 12 1.9 1.9 3.8-4.2', stroke: 'var(--dsw-alias-state-success-primary)', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+        ),
+        h(
+          'div',
+          null,
+          h('strong', null, t('scopeTitle')),
+          h('p', null, t('scopeBody')),
+          h('p', null, t('securityNote')),
+        ),
       );
     }
 
@@ -504,7 +1142,7 @@ window.__ModuleLoader__.load({
         // 当前状态相反：绿色「已连接」不能挂在「需要处理」旁边（B2）。
         // 已断开提示在后台自动进入连接阶段（preparing/downloading/starting）时
         // 必须失效，否则旧的「已断开」会与「正在准备…」同屏（R-10）。
-        const reconnecting = snapshot.phase === 'preparing' || snapshot.phase === 'downloading' || snapshot.phase === 'starting';
+        const reconnecting = CONNECTING_PHASES.includes(snapshot.phase);
         if ((noticeMeta.kind === 'connected' && snapshot.connected !== true)
           || (noticeMeta.kind === 'disconnected' && (snapshot.connected === true || reconnecting))
           || snapshot.phase === 'error') {
@@ -520,7 +1158,7 @@ window.__ModuleLoader__.load({
       // 自动连接是**后端**发起的：busy 一直是空的，但后端确实在 preparing /
       // downloading / starting。只看 busy 决定要不要轮询，会让设置页停在打开
       // 那一刻的进度文案上 —— 首次连接要 1~2 分钟，用户会以为卡死。
-      const backendConnecting = phase === 'preparing' || phase === 'downloading' || phase === 'starting';
+      const backendConnecting = CONNECTING_PHASES.includes(phase);
 
       useEffect(() => {
         // 页面必须能发现「后端自己变了」：其他页面调用 connect/disconnect、内核崩溃、
@@ -542,51 +1180,17 @@ window.__ModuleLoader__.load({
       // 一段时间。提前把这一点说清楚，对盯着加载动画的人来说，就是“正在工作”
       // 与“卡住了”的区别。
       const firstRun = snapshot?.geodataReady === false;
-      const status =
-        connected
-          ? egressFailed
-            ? t('statusConnectedDegraded')
-            : t('statusConnected')
-          : phase === 'error'
-            ? t('statusError')
-            : phase === 'downloading'
-              ? t('statusDownloading')
-              : phase === 'preparing'
-                ? firstRun
-                  ? t('statusPreparingFirst')
-                  : t('statusPreparing')
-                : phase === 'starting'
-                  ? firstRun
-                    ? t('statusStartingFirst')
-                    : t('statusStarting')
-                  : phase === 'stopping'
-                    ? t('statusStopping')
-                    : t('statusIdle');
-      const tone = connected
-        ? egressFailed
-          ? 'warn'
-          : 'on'
-        : phase === 'error'
-          ? 'error'
-          : ['downloading', 'preparing', 'starting', 'stopping'].includes(phase)
-            ? 'busy'
-            : 'off';
-      const badge =
-        connected
-          ? egressFailed
-            ? t('badgeEgressFailed')
-            : t('badgeOn')
-          : phase === 'error'
-            ? t('badgeError')
-            : tone === 'busy'
-              ? t('badgeBusy')
-              : t('badgeOff');
+      const status = connectionStatus(phase, connected, egressFailed, firstRun, t);
+      const tone = connectionTone(phase, connected, egressFailed);
+      const badge = connectionBadge(phase, connected, egressFailed, tone, t);
 
       const nodes = snapshot?.nodes || [];
       const visibleNodes = useMemo(() => {
         const query = filter.trim().toLowerCase();
         if (query === '') return nodes;
-        return nodes.filter((node) => node.name.toLowerCase().includes(query) || node.type.toLowerCase().includes(query));
+        return nodes.filter((node) => (
+          node.name.toLowerCase().includes(query) || node.type.toLowerCase().includes(query)
+        ));
       }, [nodes, filter]);
 
       function showNotice(text, kind = '') {
@@ -774,19 +1378,6 @@ window.__ModuleLoader__.load({
         if (data) showNotice(next ? t('allowInsecureOn') : t('allowInsecureOff'));
       }
 
-      function delayClass(value) {
-        if (!Number.isFinite(value)) return '';
-        if (value < 350) return 'good';
-        if (value < 900) return 'warn';
-        return 'bad';
-      }
-
-      function renderDelay(name) {
-        const value = delays[name];
-        if (!Number.isFinite(value)) return '—';
-        return `${value} ms`;
-      }
-
       // 首次 state 失败时不要只剩一句错误：后端可能只是还没起来/瞬时失败，
       // 给一个重试入口，用户不必关掉设置页再打开。
       async function reloadSnapshot() {
@@ -804,7 +1395,12 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const shell = (children) => h('div', { className: 'dshtunnel-root' }, h('style', { key: 'style' }, CSS), children);
+      const shell = (children) => h(
+        'div',
+        { className: 'dshtunnel-root' },
+        h('style', { key: 'style' }, CSS),
+        children,
+      );
 
       if (snapshot === null) {
         return shell(
@@ -820,466 +1416,90 @@ window.__ModuleLoader__.load({
       }
 
       const userinfo = snapshot.subscription.userinfo;
-      const used = userinfo ? formatBytes((userinfo.upload || 0) + (userinfo.download || 0)) : null;
-      // 只有服务端明确给了 total（含 0=不限量）才能断言配额；少一个字段就说
-      // 「不限量」等于替服务端做计费承诺（B4）。
-      const hasTotal = userinfo !== null && userinfo !== undefined && Object.prototype.hasOwnProperty.call(userinfo, 'total');
-      const traffic = userinfo
-        ? hasTotal
-          ? Number.isFinite(userinfo.total) && userinfo.total > 0
-            ? `${used} / ${formatBytes(userinfo.total)}`
-            : `${used} / ${t('unlimited')}`
-          : `${used} / ${t('unknown')}`
-        : t('unknown');
+      const traffic = trafficSummary(userinfo, t);
+      const detail = connectionDetail(phase, connected, egressFailed, snapshot.lastError, nodes.length > 0, t);
 
       return shell([
-        h(
-          'div',
-          { className: 'dshtunnel-head', key: 'head' },
-          h('div', { className: 'dshtunnel-mark' }, h(ToneIcon)),
-          h(
-            'div',
-            { className: 'dshtunnel-head-copy' },
-            h('h1', { className: 'dshtunnel-title' }, t('title')),
-            h('p', { className: 'dshtunnel-subtitle' }, t('subtitle')),
-          ),
-          h('span', { className: `dshtunnel-badge ${tone}` }, h('span', { className: 'dshtunnel-dot' }), badge),
-        ),
-
-        h(
-          'section',
-          { className: 'dshtunnel-card dshtunnel-hero', key: 'hero' },
-          h(
-            'div',
-            { className: 'dshtunnel-hero-copy' },
-            h('div', { className: 'dshtunnel-eyebrow' }, t('connection')),
-            h('div', { className: 'dshtunnel-hero-line', role: 'status', 'aria-live': 'polite' }, h('span', { className: `dshtunnel-orb ${tone}` }), status),
-            h(
-              'p',
-              { className: 'dshtunnel-muted' },
-              connected
-                ? (egressFailed ? t('egressHint') : t('proxyHint'))
-                : phase === 'error' && snapshot.lastError
-                  ? snapshot.lastError
-                  : nodes.length === 0
-                    ? t('startHint')
-                    : t('directHint'),
-            ),
-            h(
-              'div',
-              { className: 'dshtunnel-facts' },
-              h(Fact, { key: 'endpoint', label: t('endpoint'), value: connected && snapshot.port ? `127.0.0.1:${snapshot.port}` : '—' }),
-              h(Fact, { key: 'exit', label: t('exitIp'), value: snapshot.exitIp || '—' }),
-              h(Fact, { key: 'core', label: t('coreVersion'), value: snapshot.coreVersion || '—' }),
-            ),
-          ),
-          h(
-            'div',
-            { className: 'dshtunnel-hero-actions' },
-            // 自动连接进行中 connected 还是 false、busy 也是空的，但后端已经
-            // 支持取消（disconnect 会递增断开代号，随时能中止这次连接）。
-            // 这里不给「取消」入口，用户就只能再点一次「连接」去排队等它跑完。
-            (connected || busy === 'connect' || backendConnecting)
-              ? h(
-                  'button',
-                  { type: 'button', className: 'dshtunnel-btn danger', disabled: false, onClick: disconnect },
-                  busy === 'disconnect'
-                    ? t('stopping')
-                    : busy === 'connect' || backendConnecting
-                      ? t('cancel')
-                      : t('disconnect'),
-                )
-              : h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dshtunnel-btn primary',
-                    disabled: working || nodes.length === 0,
-                    onClick: connect,
-                  },
-                  busy === 'connect' ? t('connecting') : t('connect'),
-                ),
-            h(
-              'button',
-              { type: 'button', className: 'dshtunnel-btn', disabled: working || !connected, onClick: testExit },
-              busy === 'test' ? t('testingExit') : t('testExit'),
-            ),
-            // 自动连接开关：只由用户手动控制，连接/断开都不会改写它。
-            // 放在测试出口下面，因为它是「要不要连」这件事，不是订阅配置。
-            h(
-              'label',
-              {
-                className: 'dshtunnel-autoconnect',
-                key: 'auto-connect',
-                title: t('autoConnectHint'),
-              },
-              h('input', {
-                type: 'checkbox',
-                checked: snapshot.subscription.autoConnect === true,
-                // 没有可用节点时后端 scheduleAutoConnect 会直接跳过；但已经勾上
-                // 的用户必须还能关掉（否则删订阅后 autoConnect=true 会变成
-                // 勾着且点不动的死开关）。只有「关着且无节点」才禁用。
-                disabled: working || ((snapshot.subscription.nodeCount ?? 0) === 0 && snapshot.subscription.autoConnect !== true),
-                onChange: (event) => toggleAutoConnect(event.target.checked),
-                'aria-label': t('autoConnect'),
-              }),
-              h('span', { className: 'dshtunnel-autoconnect-label' }, t('autoConnect')),
-            ),
-          ),
-          // 说明文字放在整张卡片底部、横跨整行：塞进上面那列会把按钮一起
-          // 撑宽（列宽由最宽的子元素决定），用户看到的就是两个巨大的按钮。
-          h('p', { className: 'dshtunnel-autoconnect-note' }, t('autoConnectNote')),
-        ),
-
-        // 已连接但出口检测失败：连接状态保留（内核确实起来了），但必须让用户
-        // 看到「流量可能出不去」。自动连接场景下用户不在设置页，这条提示是
-        // 他打开设置页后唯一能发现「绿灯但打不开网页」的地方。
-        // 允许关闭：文案本身就说「可忽略本提示」，不能给一个关不掉、又必然
-        // 无法通过「测试出口」消除的黄条。
-        egressFailed && dismissedEgress !== (egress.message ?? '')
-          ? h(
-              'div',
-              { className: 'dshtunnel-alert warn', key: 'egress', role: 'status', 'aria-live': 'polite' },
-              h('span', null, h('b', null, `${t('egressWarningTitle')}: `), egress.message),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  onClick: () => setDismissedEgress(egress.message ?? ''),
-                  'aria-label': t('dismiss'),
-                },
-                '×',
-              ),
-            )
-          : null,
-
-        error
-          ? h(
-              'div',
-              { className: 'dshtunnel-alert error', key: 'error', role: 'alert' },
-              h('span', null, h('b', null, `${t('errorTitle')}: `), error),
-              h('button', { type: 'button', onClick: () => setError(''), 'aria-label': t('dismiss') }, '×'),
-            )
-          : null,
-        notice
-          ? h(
-              'div',
-              { className: 'dshtunnel-alert notice', key: 'notice', role: 'status', 'aria-live': 'polite' },
-              h('span', null, h('b', null, `${t('noticeTitle')}: `), notice),
-              h('button', { type: 'button', onClick: () => showNotice(''), 'aria-label': t('dismiss') }, '×'),
-            )
-          : null,
-
-        h(
-          'section',
-          { className: 'dshtunnel-card', key: 'subscription' },
-          h(
-            'div',
-            { className: 'dshtunnel-card-head' },
-            h(
-              'div',
-              null,
-              h('h2', null, t('subscriptionTitle')),
-              h('p', null, t(inputMode === 'yaml' ? 'yamlHint' : 'subscriptionHint')),
-            ),
-          ),
-          h('div', { style: { display: 'flex', gap: 8, marginBottom: 12 } },
-            ...['url', 'yaml'].map((mode) => h('button', {
-              key: mode, type: 'button', 'aria-pressed': inputMode === mode,
-              className: `dshtunnel-btn${inputMode === mode ? ' primary' : ''}`,
-              disabled: working, onClick: () => setInputMode(mode),
-            }, t(mode === 'yaml' ? 'yamlMode' : 'urlMode')))),
-          inputMode === 'yaml' ? h('div', null,
-            h('textarea', {
-              className: 'dshtunnel-input', rows: 12,
-              style: { width: '100%', height: 240, padding: 12, resize: 'vertical', fontFamily: 'monospace' },
-              'aria-label': t('yamlMode'), placeholder: t('yamlPlaceholder'),
-              spellCheck: false, autoComplete: 'off', value: yamlDraft,
-              disabled: connected || working, onChange: (event) => setYamlDraft(event.target.value),
-            }),
-            h('p', { className: 'dshtunnel-muted' }, t('yamlPrivacy')),
-            h('button', { type: 'button', className: 'dshtunnel-btn primary',
-              style: { marginTop: 10 }, disabled: connected || working || !yamlDraft.trim(),
-              onClick: importYaml,
-            }, t(busy === 'import' ? 'importing' : 'importYaml')),
-          ) : h(
-            'div',
-            { className: 'dshtunnel-inputrow' },
-            h('input', {
-              className: 'dshtunnel-input',
-              type: 'url',
-              inputMode: 'url',
-              'aria-label': t('subscriptionUrlLabel'),
-              autoComplete: 'off',
-              spellCheck: false,
-              // 输入框现在是空的，用户需要知道订阅其实已经保存了。
-              placeholder: snapshot?.subscription?.hasSubscription
-                ? `${t('subscriptionSavedHint')} ${snapshot.subscription.url}`
-                : t('subscriptionPlaceholder'),
-              value: urlDraft,
-              disabled: connected || working,
-              onChange: (event) => setUrlDraft(event.target.value),
-              onKeyDown: (event) => {
-                if (event.key === 'Enter') saveSubscription();
-              },
-            }),
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dshtunnel-btn primary',
-                disabled: connected || working || urlDraft.trim() === '',
-                onClick: saveSubscription,
-              },
-              busy === 'subscribe' ? t('updating') : t('saveSubscription'),
-            ),
-          ),
-          h(
-            'div',
-            { className: 'dshtunnel-meta' },
-            h('span', null, h('b', null, String(snapshot.subscription.nodeCount)), ` ${t('nodes')}`),
-            snapshot.subscription.updatedAt
-              ? h('span', null, `${t('updatedAt')} `, h('b', null, formatDate(snapshot.subscription.updatedAt)))
-              : null,
-            userinfo?.expire ? h('span', null, `${t('expiresAt')} `, h('b', null, formatExpiry(userinfo.expire))) : null,
-            h('span', null, `${t('traffic')} `, h('b', null, traffic)),
-            snapshot.subscription.nodeCount > 0 && !connected
-              ? h(
-                  'button',
-                  { type: 'button', className: 'dshtunnel-btn link', disabled: working, onClick: clearSubscription },
-                  t('clearSubscription'),
-                )
-              : null,
-          ),
-          h(
-            'div',
-            { className: 'dshtunnel-meta dshtunnel-allowinsecure' },
-            h('label', { className: 'dshtunnel-switch' },
-              h('input', {
-                type: 'checkbox',
-                checked: snapshot.subscription.allowInsecure === true,
-                disabled: connected || working,
-                onChange: (event) => toggleAllowInsecure(event.target.checked),
-              }),
-              h('span', { className: 'dshtunnel-switch-label' }, t('allowInsecure')),
-            ),
-            h('span', { className: 'dshtunnel-muted' }, t('allowInsecureHint')),
-          ),
-          // IPv6 是全局开关：打开后普通域名的 AAAA 解析也会启用。让用户自己
-          // 决定，而不是由订阅里是否存在 IPv6 节点替他决定。
-          h(
-            'div',
-            { className: 'dshtunnel-meta dshtunnel-ipv6' },
-            h('label', { className: 'dshtunnel-switch' },
-              h('input', {
-                type: 'checkbox',
-                checked: snapshot.subscription.ipv6 === true,
-                disabled: connected || working,
-                onChange: (event) => toggleIpv6(event.target.checked),
-              }),
-              h('span', { className: 'dshtunnel-switch-label' }, t('ipv6')),
-            ),
-            h('span', { className: 'dshtunnel-muted' }, t('ipv6Hint')),
-          ),
-          snapshot.subscription.warnings?.length
-            ? h(
-                'div',
-                { className: 'dshtunnel-warn' },
-                snapshot.subscription.warnings.map((warning) => h('div', { key: warning }, warning)),
-              )
-            : null,
-          !snapshot.coreAvailable
-            ? h('div', { className: 'dshtunnel-meta' }, h('span', null, t('firstRunNote')))
-            : null,
-          // coreAvailable 只说明文件在。校验失败 / 自定义内核未校验这两种情况
-          // 必须显式说明，否则「文件存在」会被读成「内核可用」，而真正的原因
-          // （校验没过）要等用户点连接才以一条报错出现。
-          snapshot.coreVerified === false
-            ? h(
-                'div',
-                { className: 'dshtunnel-warn', key: 'core-verify-failed' },
-                h('span', null, t('coreVerifyFailed')),
-              )
-            : snapshot.coreVerified === null && snapshot.coreCustom === true
-              ? h(
-                  'div',
-                  { className: 'dshtunnel-meta', key: 'core-unverified' },
-                  h('span', null, t('coreUnverified')),
-                )
-              : snapshot.coreVerified === true
-                ? h(
-                    'div',
-                    { className: 'dshtunnel-meta', key: 'core-verified' },
-                    h('span', null, t('coreVerifiedNote')),
-                  )
-                : null,
-        ),
-
-        h(
-          'section',
-          { className: 'dshtunnel-card', key: 'nodes' },
-          h(
-            'div',
-            { className: 'dshtunnel-card-head' },
-            h('div', null, h('h2', null, t('nodeTitle')), h('p', null, t('nodeHint'))),
-            nodes.length > 0
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dshtunnel-btn',
-                    disabled: working || !connected,
-                    onClick: latencyAll,
-                  },
-                  busy === 'latency:all' ? t('testing') : t('testAll'),
-                )
-              : null,
-          ),
-          nodes.length === 0
-            ? h(
-                'div',
-                { className: 'dshtunnel-empty' },
-                h('strong', null, t('noNodes')),
-                h('p', null, t('noNodesHint')),
-                h(
-                  'div',
-                  { className: 'dshtunnel-steps' },
-                  [t('firstStep'), t('secondStep'), t('thirdStep')].map((label, index) =>
-                    h('span', { className: 'dshtunnel-step', key: label }, h('i', null, String(index + 1)), label),
-                  ),
-                ),
-              )
-            : h(
-                'div',
-                null,
-                h('input', {
-                  className: 'dshtunnel-input',
-                  type: 'search',
-                  placeholder: t('searchPlaceholder'),
-                  value: filter,
-                  onChange: (event) => setFilter(event.target.value),
-                  'aria-label': t('searchPlaceholder'),
-                }),
-                h(
-                  'div',
-                  { className: 'dshtunnel-list' },
-                  visibleNodes.length === 0
-                    ? h('p', { className: 'dshtunnel-muted' }, t('filterEmpty'))
-                    : visibleNodes.map((node) =>
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        key: node.name,
-                        className: `dshtunnel-node${node.name === snapshot.selected ? ' selected' : ''}${node.hidden ? ' hidden' : ''}`,
-                        disabled: working || node.hidden === true,
-                        onClick: () => selectNode(node),
-                        onDoubleClick: () => latencyOne(node),
-                        title: node.hidden ? t('nodeHidden') : `${node.name} — ${t('selectNode')}`,
-                        'aria-pressed': node.name === snapshot.selected,
-                      },
-                      h('span', { className: 'dshtunnel-radio' }),
-                      h('span', { className: 'dshtunnel-node-name' }, node.name),
-                      h('span', { className: 'dshtunnel-type' }, node.type),
-                      node.insecure
-                        ? h('span', { className: 'dshtunnel-insecure', title: t('insecureNode') }, '!')
-                        : null,
-                      h(
-                        'span',
-                        { className: `dshtunnel-delay ${delayClass(delays[node.name])}` },
-                        busy === `latency:${node.name}` ? '…' : renderDelay(node.name),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-        ),
-
-        h(
-          'section',
-          { className: 'dshtunnel-card', key: 'direct' },
-          h(
-            'div',
-            { className: 'dshtunnel-card-head' },
-            h(
-              'div',
-              null,
-              h('h2', null, t('directListTitle')),
-              h('p', null, t('directListHint')),
-            ),
-          ),
-          h(
-            'div',
-            { className: 'dshtunnel-inputrow' },
-            h('input', {
-              className: 'dshtunnel-input',
-              type: 'text',
-              autoComplete: 'off',
-              spellCheck: false,
-              'aria-label': t('directHostLabel'),
-              placeholder: t('directPlaceholder'),
-              value: directDraft,
-              disabled: connected || working,
-              onChange: (event) => setDirectDraft(event.target.value),
-              onKeyDown: (event) => {
-                if (event.key === 'Enter') addDirectHost();
-              },
-            }),
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dshtunnel-btn primary',
-                disabled: connected || working || directDraft.trim() === '',
-                onClick: addDirectHost,
-              },
-              busy === 'direct' ? t('updating') : t('directAdd'),
-            ),
-          ),
-          (snapshot.directHosts ?? []).length === 0
-            ? h('p', { className: 'dshtunnel-muted' }, t('directEmpty'))
-            : h(
-                'div',
-                { className: 'dshtunnel-meta dshtunnel-directlist' },
-                ...(snapshot.directHosts ?? []).map((entry) =>
-                  h(
-                    'span',
-                    { className: 'dshtunnel-step', key: entry },
-                    h('code', null, entry),
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        className: 'dshtunnel-btn link',
-                        disabled: connected || working,
-                        onClick: () => removeDirectHost(entry),
-                        'aria-label': t('directRemove'),
-                      },
-                      '×',
-                    ),
-                  ),
-                ),
-              ),
-          h('p', { className: 'dshtunnel-muted' }, t('directNote')),
-        ),
-
-        h(
-          'div',
-          { className: 'dshtunnel-scope', key: 'scope' },
-          h(
-            'svg',
-            { width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
-            h('path', { d: 'M12 3.5 5.5 6v5.4c0 4.1 2.7 7.7 6.5 9.1 3.8-1.4 6.5-5 6.5-9.1V6L12 3.5Z', stroke: 'var(--dsw-alias-label-secondary)', strokeWidth: 1.6, strokeLinejoin: 'round' }),
-            h('path', { d: 'm9.2 12 1.9 1.9 3.8-4.2', stroke: 'var(--dsw-alias-state-success-primary)', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round' }),
-          ),
-          h(
-            'div',
-            null,
-            h('strong', null, t('scopeTitle')),
-            h('p', null, t('scopeBody')),
-            h('p', null, t('securityNote')),
-          ),
-        ),
+        h(PageHeader, { key: 'head', t, tone, badge }),
+        h(ConnectionCard, {
+          key: 'hero',
+          t,
+          snapshot,
+          connected,
+          tone,
+          status,
+          detail,
+          busy,
+          backendConnecting,
+          working,
+          nodeCount: nodes.length,
+          onDisconnect: disconnect,
+          onConnect: connect,
+          onTestExit: testExit,
+          onToggleAutoConnect: toggleAutoConnect,
+        }),
+        h(Alerts, {
+          key: 'alerts',
+          t,
+          error,
+          notice,
+          egress,
+          egressFailed,
+          dismissedEgress,
+          onDismissEgress: setDismissedEgress,
+          onDismissError: () => setError(''),
+          onDismissNotice: () => showNotice(''),
+        }),
+        h(SubscriptionCard, {
+          key: 'subscription',
+          t,
+          snapshot,
+          inputMode,
+          urlDraft,
+          yamlDraft,
+          busy,
+          working,
+          connected,
+          userinfo,
+          traffic,
+          onModeChange: setInputMode,
+          onUrlDraftChange: setUrlDraft,
+          onYamlDraftChange: setYamlDraft,
+          onSaveSubscription: saveSubscription,
+          onImportYaml: importYaml,
+          onClearSubscription: clearSubscription,
+          onToggleAllowInsecure: toggleAllowInsecure,
+          onToggleIpv6: toggleIpv6,
+        }),
+        h(NodesCard, {
+          key: 'nodes',
+          t,
+          snapshot,
+          nodes,
+          visibleNodes,
+          connected,
+          working,
+          busy,
+          filter,
+          delays,
+          onFilterChange: setFilter,
+          onSelectNode: selectNode,
+          onLatencyAll: latencyAll,
+          onLatencyOne: latencyOne,
+        }),
+        h(DirectHostsCard, {
+          key: 'direct',
+          t,
+          snapshot,
+          directDraft,
+          connected,
+          working,
+          busy,
+          onDirectDraftChange: setDirectDraft,
+          onAddDirectHost: addDirectHost,
+          onRemoveDirectHost: removeDirectHost,
+        }),
+        h(ScopeFooter, { key: 'scope', t }),
       ]);
     }
 

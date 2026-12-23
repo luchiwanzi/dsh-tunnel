@@ -281,6 +281,32 @@ test('buildConfig：方括号形式的 IPv6 server 被剥成裸地址', async ()
   assert.doesNotMatch(text, /\[2001:db8::1\]/);
 });
 
+test('buildConfig：directHosts 通过共享校验生成并过滤直连规则', async () => {
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const { text } = buildConfig([], {
+    mixedPort: 7890,
+    apiPort: 9090,
+    secret: 'test',
+    cnDirect: false,
+    directHosts: [
+      'example.com',
+      '.corp.internal',
+      '10.20.30.0/24',
+      '192.168.1.5',
+      '2001:db8::/32',
+      'bad entry',
+      '1.2.3.4/00024',
+    ],
+  });
+  assert.match(text, /DOMAIN-SUFFIX,example\.com,DIRECT/);
+  assert.match(text, /DOMAIN-SUFFIX,corp\.internal,DIRECT/);
+  assert.match(text, /IP-CIDR,10\.20\.30\.0\/24,DIRECT,no-resolve/);
+  assert.match(text, /IP-CIDR,192\.168\.1\.5\/32,DIRECT,no-resolve/);
+  assert.match(text, /IP-CIDR,2001:db8::\/32,DIRECT,no-resolve/);
+  assert.doesNotMatch(text, /bad entry/);
+  assert.doesNotMatch(text, /00024/);
+});
+
 test('isIpv6LiteralServer：IPv4-mapped 地址不算 IPv6', async () => {
   // ::ffff:1.2.3.4 在内核里按 IPv4 拨号，ipv6:false 也能连通（已用 TCP
   // listener 实测）。把它算成 IPv6 节点会触发一条假提示。
@@ -556,4 +582,25 @@ test('R-04：外部分支预取消不 digest/拷贝，且目标目录不出现�
     else process.env.DSH_TUNNEL_GEODATA_DIR = previous;
     await rm(root, { recursive: true, force: true }).catch(() => {});
   }
+});
+
+test('readCoreLog：从偏移 0 读取两个流、分别 trim、换行拼接并截取末尾', async () => {
+  const { readCoreLog } = await import('../lib/mihomo.js');
+  const reads = [];
+  const stream = (text) => ({
+    readFrom(offset) {
+      reads.push(offset);
+      return { text: text.slice(offset) };
+    },
+  });
+  const handle = {
+    collected: {
+      stdout: stream('  OUT  '),
+      stderr: stream('ERR'),
+    },
+  };
+  assert.equal(await readCoreLog(handle), 'OUT\nERR');
+  assert.deepEqual(reads, [0, 0]);
+  assert.equal(await readCoreLog({ collected: { stdout: stream('abcdef'), stderr: stream('   ') } }, 3), 'def');
+  assert.deepEqual(reads, [0, 0, 0, 0]);
 });
