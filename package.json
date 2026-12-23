@@ -1,6 +1,6 @@
 {
   "name": "@wanziya/dsh-tunnel",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "type": "module",
   "description": "Subscription-driven outbound proxy for the agent runtime: local mihomo core, settings page, China-direct split routing, and Harness-scoped network routing.",
   "keywords": [
