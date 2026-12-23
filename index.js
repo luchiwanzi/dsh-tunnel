@@ -1,10 +1,10 @@
 /**
- * Host half of the DSH Tunnel plugin.
+ * DSH Tunnel 插件的宿主端代码。
  *
- * One subscription becomes a local mihomo process. While connected, the
- * plugin installs DSH's process-wide outbound proxy policy, so the harness's
- * own `fetch` traffic (models, web tools, MCP) and future subprocesses use the
- * selected node. The system proxy and OS routing table are never touched.
+ * 一条订阅变成一个本地 mihomo 进程。连接期间，
+ * 插件会安装 DSH 的进程级出站代理策略，让 harness 自身的
+ * `fetch` 流量（模型请求、联网工具、MCP）以及后续子进程都使用
+ * 选中的节点。系统代理和操作系统路由表始终不会被改动。
  */
 
 import { existsSync } from 'node:fs';
@@ -48,11 +48,11 @@ const API_PATH = '/dsh-tunnel/api';
 const STATE_PATH = path.join(DATA_DIR, 'state.json');
 const MAX_SUBSCRIPTION_BYTES = 6 * 1024 * 1024;
 /**
- * How long the body of a subscription response may take to arrive.
+ * 订阅响应体最长可以等待多久才到达。
  *
- * The dial has its own per-address bound, but that stops applying once the
- * connection is established: a server that sends headers and then stalls would
- * otherwise block the read forever, and the API queue is serial.
+ * 拨号本身对每个地址有独立的上限，但连接建立后这个上限就不再适用：
+ * 如果服务器发完响应头就卡住，读取会被永久阻塞，
+ * 而 API 队列是串行的。
  */
 const BODY_READ_TIMEOUT_MS = 30_000;
 const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
@@ -66,7 +66,7 @@ const PROXY_DISPOSE_TIMEOUT_MS = 5_000;
  */
 const AUTO_CONNECT_DELAY_MS = 1_200;
 
-/** Node URIs pasted straight into the subscription box, one per line. */
+/** 直接粘贴进订阅输入框的节点 URI，每行一条。 */
 const NODE_URI = /^(?:ss|vmess|trojan|vless|hysteria2|hy2|tuic|socks|socks5|socks5h):\/\//i;
 const EGRESS_URLS = ['https://ifconfig.me/ip', 'https://api.ipify.org?format=json', 'https://ipinfo.io/ip'];
 const DELAY_URL = 'https://www.gstatic.com/generate_204';
@@ -127,7 +127,7 @@ const runtime = {
   lastError: null,
   coreHandle: null,
   coreAbort: null,
-  // Aborts the geodata download when the user disconnects mid-connect.
+  // 用户中途断开连接时，中止地理数据下载。
   connectAbort: null,
   /**
    * 「用户要求取消」的独立标记。
@@ -276,7 +276,7 @@ let shutdownPromise;
 let subscribeAbort = new AbortController();
 let hostContext;
 let configuredCorePath = '';
-/** Extra hosts/IPs the user wants pinned to DIRECT, from the plugin config. */
+/** 插件配置里用户希望固定走 DIRECT 的额外 hosts/IP。 */
 let configuredDirectHosts = [];
 
 export const inject = ['webServer', 'connection', 'subprocess'];
@@ -356,7 +356,7 @@ export function apply(ctx, config = {}) {
   // 被重载时两个句柄都是 null，文件却已经写下了（ISSUE-03）；也不能无条件
   // 按固定路径删，否则会删掉新实例马上写入的配置（ISSUE-04）。统一按
   // configOwner 的实例代号在 configChain 里做条件删除，见下方 stateEpoch 递增后。
-  // Reset the process-local runtime flags that a previous unload marked as disposed.
+  // 重置上一个实例卸载时标记为已释放的进程内运行时标志。
   runtime.disposed = false;
   runtime.phase = 'idle';
   runtime.connected = false;
@@ -396,10 +396,10 @@ export function apply(ctx, config = {}) {
     hosts: {},
     allowInsecure: false,
     ipv6: false,
-    // Every place that rebuilds `state` has to list this field, or it vanishes
-    // on that reset and the next read throws "not iterable". `loadState` fills
-    // it from disk a moment later; the empty array here is what keeps the shape
-    // valid in between.
+    // 每一处重建 `state` 的地方都必须列出这个字段，否则
+    // 它在这次重置中会消失，下一次读取就会抛出 "not iterable"。`loadState` 稍后
+    // 会从磁盘填入它；这里先放一个空数组，是为了让结构
+    // 在这段间隙里保持合法。
     directHosts: [],
     // 自动连接同理：这里先置 false，真正的值由 loadState 从磁盘读回。
     autoConnect: false,
@@ -1004,28 +1004,28 @@ function sanitizeUserinfo(value) {
 }
 
 /**
- * Accept only entries that can become a valid mihomo rule.
+ * 只接受能够成为合法 mihomo 规则的条目。
  *
- * Shape decides the rule type later (see userDirectRules in lib/mihomo.js), so
- * this only has to reject what is neither an address nor a hostname. Refusing
- * here rather than at config build time keeps one bad paste from making the
- * whole tunnel fail to start.
+ * 稍后由形状决定规则类型（见 lib/mihomo.js 中的 userDirectRules），所以
+ * 这里只需要拒绝既不是地址也不是主机名的内容。在这一步
+ * 拒绝，而不是等到生成配置时才拒绝，可以避免一次错误粘贴
+ * 导致整条隧道无法启动。
  */
 /**
- * True when `value` is a hostname, an IP literal, or a CIDR block.
+ * 当 `value` 是主机名、IP 字面量或 CIDR 网段时返回 true。
  *
- * The address test runs through node:net's own parser rather than a character
- * class. A character-class test accepts anything made of hex digits and dots,
- * which means "abc123" and "cafe1" pass as addresses and then reach mihomo as
- * `IP-CIDR,abc123/32` — a rule the core rejects, which takes the whole config
- * with it and leaves the user with a tunnel that will not start. Measured on
- * exactly that input before this change.
+ * 地址判断走的是 node:net 自带的解析器，而不是字符
+ * 类。字符类会把任何由十六进制数字和点组成的字符串都当成
+ * 地址，于是 "abc123" 和 "cafe1" 能通过检查，随后以
+ * `IP-CIDR,abc123/32` 的形式交给 mihomo —— 一条内核拒绝的规则，
+ * 会连带拖垮整份配置，留给用户的是一条启动不起来的隧道。
+ * 改动前用上述输入实测过，结果正是如此。
  */
 function isDirectEntry(value) {
   if (value.includes('/')) {
     const [base, prefix] = value.split('/');
-    // Digits only: Number('abc') is NaN but Number('') is 0, so an integer
-    // check alone would accept `1.2.3.4/` as a /0 rule.
+    // 只接受纯数字：Number('abc') 是 NaN，但 Number('') 是 0，所以只做整数
+    // 检查会把 `1.2.3.4/` 当成 /0 规则放行。
     if (!/^\d{1,3}$/.test(prefix)) return false;
     const bits = Number(prefix);
     const version = isIP(base);
@@ -1035,8 +1035,8 @@ function isDirectEntry(value) {
     return false;
   }
   if (isIP(value) !== 0) return true;
-  // A dotted token that is not a legal address ("999.1.1.1") is not a hostname
-  // either, however much it looks like one.
+  // 不是合法地址的点分记号（"999.1.1.1"）同样也不是主机名，
+  // 不管它看起来多像。
   if (/^[\d.]+$/.test(value)) return false;
   return /^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/.test(value);
 }
@@ -1104,9 +1104,9 @@ function publicState() {
     // 是否在使用自定义内核。自定义内核跳过 pin 校验，前端要据此说明
     // 「未校验」而不是显示成「内核已就绪」，否则两种完全不同的可信度会被混为一谈。
     coreCustom: typeof configuredCorePath === 'string' && configuredCorePath.trim() !== '',
-    // Whether the split-rule databases are on disk. The first connect has to
-    // fetch them, which takes tens of seconds; the UI says so instead of
-    // showing an unexplained wait on `preparing`.
+    // 分流规则数据库是否已在磁盘上。首次连接必须
+    // 先把它们下载下来，这要花几十秒；界面会说明这一点，而不是
+    // 让用户在 `preparing` 状态上看到一段没有解释的等待。
     geodataReady: geodataStatus(),
     subscription: {
       url: maskSubscriptionUrl(state.subscriptionUrl),
@@ -1421,7 +1421,7 @@ async function fetchSubscription(initialUrl, signal = undefined) {
     });
     const status = response.statusCode ?? 0;
     if (status >= 300 && status < 400) {
-      // Drain the redirect body so the socket is released before the next hop.
+      // 把重定向响应体抽干，确保套接字在进入下一跳前被释放。
       response.resume();
       const decision = resolveRedirect(current, response.headers.location, visited, hop);
       if (decision.action === 'stop') {
@@ -1486,8 +1486,8 @@ async function updateSubscription(rawUrl, instanceEpoch = stateEpoch, signal = u
   const url = rawUrl.trim();
   if (url === '') throw new Error('请输入订阅链接');
   if (url.length > 4096) throw new Error('订阅链接过长');
-  // A node URI (vless://, ss://, …) is a single proxy, not a fetchable URL.
-  // Route it through the local parser so pasting a share link just works.
+  // 节点 URI（vless://、ss:// 等）是单个代理，不是可拉取的 URL。
+  // 把它交给本地解析器处理，粘贴分享链接就能直接生效。
   if (NODE_URI.test(url)) return importSubscription(url, instanceEpoch);
   let parsed;
   try {
@@ -1540,17 +1540,17 @@ async function updateSubscription(rawUrl, instanceEpoch = stateEpoch, signal = u
 
   return applySubscription(result, {
     url,
-    // `fetchSubscription` returns Node's plain header object (lower-cased keys),
-    // not a WHATWG `Headers` — so there is no `.get()` here. Reading it by key is
-    // the only correct form; calling `.get()` threw on every successful update.
+    // `fetchSubscription` 返回的是 Node 的普通响应头对象（键已小写），
+    // 不是 WHATWG `Headers` —— 所以这里没有 `.get()`。按 key 读取
+    // 是唯一正确的形式；调用 `.get()` 曾在每次成功更新时抛错。
     userinfo: parseUserinfo(response.headers['subscription-userinfo']) ?? state.userinfo,
   }, instanceEpoch);
 }
 
 /**
- * Import a raw Clash YAML document (or base64/plain URI list) from the UI. It
- * has no URL to update from, so the stored URL is cleared and the cached nodes
- * become the source of truth.
+ * 从界面导入原始 Clash YAML 文档（或 base64/纯文本 URI 列表）。它
+ * 没有可用于更新的 URL，所以会清空存储的 URL，改以缓存的节点
+ * 作为事实来源。
  */
 async function importSubscription(rawContent, instanceEpoch = stateEpoch) {
   // 只由 enqueue 调度，或从 updateSubscription 的同步段（入口刚校验过）调用。
@@ -1616,11 +1616,11 @@ async function clearSubscription(instanceEpoch = stateEpoch) {
     userinfo: null,
     hosts: {},
     allowInsecure: false,
-    // IPv6 is a user setting, like the direct list: clearing the subscription
-    // must not silently turn it back off.
+    // IPv6 和直连名单一样，是用户设置：清除订阅
+    // 不能悄悄把它重新关掉。
     ipv6: state.ipv6 === true,
-    // Removing a subscription clears what came with it, but the direct list is
-    // the user's own setting and is not part of the subscription — it survives.
+    // 移除订阅会清掉随订阅一起带来的内容，但直连名单是
+    // 用户自己的设置，不属于订阅 —— 它会保留下来。
     directHosts: Array.isArray(state.directHosts) ? state.directHosts : [],
     // 自动连接也是用户自己的设置：删订阅不等于关掉它。
     autoConnect: state.autoConnect === true,
@@ -1851,10 +1851,10 @@ async function connectInternal(epoch, instanceEpoch) {
     throwIfCancelled(instanceEpoch, connectGeneration);
     runtime.coreVerified = customCore ? null : true;
 
-    // The China-direct rules reference GeoSite.dat and GeoIP.dat. A rule whose
-    // database is missing stops the core from starting at all, so the databases
-    // are provisioned first and the rules are dropped when that fails: a working
-    // tunnel without split routing beats no tunnel.
+    // 中国直连规则会引用 GeoSite.dat 和 GeoIP.dat。规则所引用的
+    // 数据库缺失会让内核完全无法启动，所以会先准备数据库；
+    // 准备失败时就丢弃这些规则：一条没有分流但仍可用的
+    // 隧道，总好过没有隧道。
     const missingGeodata = await ensureGeodata({
       log: (message) => {
         const logger = hostContext?.logger;
@@ -1866,15 +1866,15 @@ async function connectInternal(epoch, instanceEpoch) {
     const cnDirect = missingGeodata.length === 0;
     let geodataNote = null;
     if (!cnDirect) {
-      // Say it in three places, because each reaches a different reader: the
-      // log for whoever debugs it, the connection error line for whoever just
-      // clicked Connect, and `warnings` for the settings page that shows the
-      // subscription state.
+      // 分三处说明，因为每一处都面向不同的读者：给排查问题的人
+      // 看日志，给刚点下连接的人看连接错误行，
+      // `warnings` 则给设置页看，该页面会展示
+      // 当前的订阅状态。
       //
-      // The failure being reported here is subtle by nature — the tunnel
-      // connects fine, it is only the split routing that silently did not turn
-      // on — so "connected successfully" with no explanation is exactly the
-      // wrong message.
+      // 这里报告的故障本身就很隐蔽 —— 隧道
+      // 可以正常连接，只是分流悄悄地没有生效 ——
+      // 所以只说一句“连接成功”而不给任何解释，正是
+      // 最糟糕的提示。
       const detail = missingGeodata.join('、');
       const logger = hostContext?.logger;
       if (logger && typeof logger.warn === 'function') {
@@ -1924,9 +1924,9 @@ async function connectInternal(epoch, instanceEpoch) {
       hosts,
       cnDirect,
       ipv6: state.ipv6 === true,
-      // The config file is for a fixed list the deployment owns; the UI list is
-      // what the person in front of it just typed. Both are honoured, config
-      // first so a value pinned by the deployment is never silently dropped.
+      // 配置文件面向的是部署方维护的固定列表；界面里的列表则是
+      // 用户刚刚输入的内容。两者都生效，且配置优先，
+      // 这样部署方固定的值绝不会被悄悄丢掉。
       directHosts: [...configuredDirectHosts, ...(Array.isArray(state.directHosts) ? state.directHosts : [])],
     });
     // 形状被内核拒绝的 encryption 已经在 buildConfig 里摘掉了，否则一条坏值会让
@@ -1955,15 +1955,15 @@ async function connectInternal(epoch, instanceEpoch) {
     }
     throwIfCancelled(instanceEpoch, connectGeneration);
 
-    // Check the file with the core's own parser before starting it for real.
-    // This is where a bad node is caught while the node list is still in hand:
-    // the core reports "proxy 3: ..." by index only, and by the time that
-    // reaches the settings page the connection has already failed and the user
-    // has no way to tell which of two hundred nodes is the one to delete.
+    // 在正式启动前，先用内核自己的解析器检查文件。
+    // 这里能在节点列表还在手中时抓住坏节点：
+    // 内核只按索引报告 "proxy 3: ..."，等这条信息
+    // 传到设置页时，连接早已失败，用户
+    // 根本无从知道两百个节点里该删的是哪一个。
     const diagnosis = await diagnoseConfig(corePath, nodesInUse, instanceEpoch, connectAbort.signal);
-    // The check is interruptible now, so a Disconnect during it has to stop the
-    // connect here. Without this the flow would carry on and start a core the
-    // user has just asked to shut down.
+    // 现在这项检查可以被中断，因此检查期间的“断开连接”必须在此处
+    // 终止连接流程。没有这一步，流程会继续执行并启动一个
+    // 用户刚刚要求关闭的内核。
     throwIfCancelled(instanceEpoch, connectGeneration);
     if (diagnosis !== null) throw new Error(diagnosis);
 
@@ -2145,18 +2145,18 @@ async function cleanupStaleConnect(handle, abort, proxyDispose, configToken = nu
 }
 
 /**
- * Ask the core to check the generated file, and turn a rejection into advice.
+ * 让内核检查生成的配置文件，并把拒绝原因转成可执行的建议。
  *
- * Returns `null` when the file is good. Otherwise returns a message that says
- * which nodes are at fault and what happens to them, after removing those nodes
- * from the saved subscription so the next Connect succeeds.
+ * 文件没问题时返回 `null`。否则在把那些有问题的节点
+ * 从已保存的订阅中移除后，返回一条说明哪些节点有问题、
+ * 会如何处理它们的消息，这样下一次连接就能成功。
  *
- * The removal is the point. A user cannot edit an individual node in the
- * settings page, and re-importing the whole subscription to drop one bad entry
- * is not a reasonable thing to ask. Since the subscription is regenerated
- * wholesale on update, dropping the unusable entries from *the stored copy* is
- * both safe and self-healing: updating the subscription brings them back, and
- * if the provider fixes them they work again.
+ * 移除才是关键。用户无法在设置页编辑单个节点，
+ * 而为了去掉一个坏条目重新导入整份订阅
+ * 也不是合理的请求。既然订阅更新时会整体重建，
+ * 从**已保存的副本**里删掉不可用的条目既安全又能自愈：
+ * 更新订阅会把它们带回来，
+ * 如果服务商修好了，它们又能正常使用。
  *
  * @param {string} corePath
  * @param {{ name?: string, type?: string }[]} nodes
@@ -2172,23 +2172,23 @@ async function diagnoseConfig(corePath, nodes, instanceEpoch = stateEpoch, signa
       : undefined;
     result = await testConfig(corePath, { runner, signal });
   } catch (error) {
-    // The check itself failing must never replace the real error path: fall
-    // through to a normal start and let the core report whatever it reports.
+    // 检查本身失败绝不能顶替真正的错误路径：
+    // 直接走正常启动，让内核报告它实际报告的内容。
     const logger = hostContext?.logger;
     if (logger && typeof logger.warn === 'function') logger.warn('tunnel: 配置自检不可用，跳过：' + errorMessage(error));
     return null;
   }
   if (result.ok) return null;
   if (result.problems.length === 0) {
-    // Rejected for a reason the parser did not recognise. Show the tail rather
-    // than claiming success.
+    // 因解析器无法识别的原因被拒绝。展示输出尾部，
+    // 而不是宣称成功。
     return `内核拒绝了生成的配置：${result.raw.trim().split('\n').slice(-3).join(' ').slice(0, 400)}`;
   }
 
   const lines = result.problems.map((problem) => describeCoreProblem(problem, nodes));
-  // Only nodes the core located can be removed; an index of -1 means the
-  // problem is not attributable to one entry, and guessing would delete the
-  // wrong thing.
+  // 只有内核指明了位置的节点才能移除；索引为 -1 意味着
+  // 问题无法归到某一个条目上，靠猜只会删错
+  // 东西。
   const badIndexes = new Set(
     result.problems.filter((problem) => problem.index >= 0 && problem.index < nodes.length).map((problem) => problem.index),
   );
@@ -2201,9 +2201,9 @@ async function diagnoseConfig(corePath, nodes, instanceEpoch = stateEpoch, signa
   assertInstanceCurrent(instanceEpoch);
   if (signal?.aborted === true) throw cancelledError();
   const badNames = new Set([...badIndexes].map((index) => nodes[index]?.name).filter((name) => typeof name === 'string'));
-  // Dropping entries is only self-healing when a subscription can put them
-  // back. A node list the user pasted in has no other source: removing it
-  // would empty the settings page with nothing left to re-import from.
+  // 只有订阅能把节点补回来时，删除条目才具备自愈能力。
+  // 用户粘贴进来的节点列表没有其他来源：删掉它
+  // 会让设置页变空，而且没有任何地方可以重新导入。
   if (state.subscriptionUrl === '') {
     return `${lines.join('；')}。这些节点无法使用，请更新订阅或重新导入后再试`;
   }
@@ -2233,16 +2233,16 @@ async function diagnoseConfig(corePath, nodes, instanceEpoch = stateEpoch, signa
 }
 
 /**
- * Extend the stored host overrides with a pinned address for every proxy server
- * that resolves to IPv6 only.
+ * 为每个只解析出 IPv6 的代理服务器，在已保存的 host 覆盖项里
+ * 补充一条固定地址。
  */
 async function resolveProxyServers(nodes, storedHosts) {
   const base = storedHosts !== null && typeof storedHosts === 'object' ? storedHosts : {};
   try {
     return await pinIpv6OnlyServers(nodes, base);
   } catch (error) {
-    // Resolution is best-effort: a failure here must never block connecting.
-    // Still surface it so a regression in the resolver is not silently lost.
+    // 解析是尽力而为：这里的失败绝不能阻塞连接。
+    // 但仍要把失败暴露出来，以免解析器的回归被悄悄吞掉。
     const logger = hostContext?.logger;
     if (logger && typeof logger.warn === 'function') {
       logger.warn('tunnel: 节点 IPv6 解析降级，继续连接：' + errorMessage(error));
@@ -2287,8 +2287,8 @@ async function teardownRuntime() {
   // 递增点只在 disconnectInternal（见那里）。
   // 记下"用户要求停止"这件事本身，而不是只留下一个会被置空的 AbortSignal。
   runtime.cancelRequested = true;
-  // A disconnect mid-connect must stop the geodata download in its tracks; the
-  // fetch aborts and ensureGeodata returns its missing list immediately.
+  // 连接过程中断开必须立刻停止地理数据下载；
+  // fetch 会中止，ensureGeodata 会立即返回仍然缺失的列表。
   if (runtime.connectAbort !== null) {
     runtime.connectAbort.abort();
     runtime.connectAbort = null;
@@ -2321,7 +2321,7 @@ async function teardownRuntime() {
     try {
       handle.terminate();
     } catch {
-      // The process may already have exited.
+      // 进程可能已经退出了。
     }
   }
   const cleanup = (async () => {
@@ -2579,7 +2579,7 @@ async function runEgressCheck() {
           const data = JSON.parse(text);
           if (data !== null && typeof data === 'object' && typeof data.ip === 'string') ip = data.ip;
         } catch {
-          // Keep the raw text as a best-effort answer.
+          // 保留原始文本，作为尽力而为的返回结果。
         }
       }
       if (ip === '') {
@@ -2624,34 +2624,34 @@ async function testEgress(instanceEpoch = stateEpoch) {
 }
 
 /**
- * Hosts that must never enter the tunnel, whatever the rule set says.
+ * 无论规则集怎么写，都绝不能进入隧道的 hosts。
  *
- * A rule of DIRECT inside mihomo still routes the connection through the core:
- * the request is accepted on the loopback port, the core dials the target
- * itself. That is fine for latency, but it hands every such request to a
- * process that is also carrying traffic from a foreign exit node — and at least
- * one local service rejects requests that arrive through it (the WorkBuddy
- * bridge returns 502 transport failures only while the tunnel is connected,
- * even though the same URLs answer normally when fetched directly).
+ * mihomo 里的 DIRECT 规则仍会把连接送进内核：
+ * 请求在回环端口上被接受，内核自己去拨目标
+ * 地址。这对延迟来说没什么问题，但它把这些请求都交给了
+ * 一个同时承载海外出口节点流量的进程 —— 而且至少
+ * 有一个本地服务会拒绝经由它到达的请求（WorkBuddy
+ * bridge 只在隧道连接时返回 502 传输失败，
+ * 而同样的 URL 直接请求却正常）。
  *
- * NO_PROXY is the only mechanism that keeps a request out of the core
- * entirely, so the domestic services that matter are listed here and are
- * fetched by the host process itself.
+ * NO_PROXY 是唯一能让请求完全绕开内核的机制，
+ * 所以这里列出了重要的国内服务，由宿主进程
+ * 自己发起请求。
  *
- * Values from the environment are appended rather than replaced: a deployment
- * that already pins its own bypass list keeps it.
+ * 环境变量里已有的值会追加而不是替换：已经固定了
+ * 自己绕过列表的部署能保留原有配置。
  */
 const DEFAULT_NO_PROXY = [
   'localhost',
   '127.0.0.1',
   '::1',
-  // WorkBuddy bridge upstreams (Tencent). Domestic, and currently unhappy when
-  // reached through the core — see the comment above.
+  // WorkBuddy bridge 的上游（腾讯）。属于国内服务，目前经内核
+  // 访问时会出问题 —— 见上面的注释。
   //
-  // These are exact hostnames, not wildcard suffixes. A leading dot in NO_PROXY
-  // matches the whole domain (".tencent.com" would bypass every Tencent host,
-  // including ones the user may actually want on the tunnel). The bridge only
-  // talks to these three hosts, so naming them exactly keeps the bypass tight.
+  // 这些是精确主机名，不是通配后缀。NO_PROXY 里带前导点的
+  // 项会匹配整个域名（".tencent.com" 会绕过所有腾讯主机，
+  // 包括用户可能希望走隧道的那些）。该 bridge 只
+  // 与这三个主机通信，所以精确列出它们能让绕过范围保持最小。
   'copilot.tencent.com',
   'www.codebuddy.cn',
   'www.workbuddy.ai',
@@ -2677,8 +2677,8 @@ async function installProxy(port, token) {
       ['http_proxy', `http://127.0.0.1:${port}`],
       ['https_proxy', `http://127.0.0.1:${port}`],
     ]);
-    // Always set no_proxy: leaving the core in the path for the hosts above is
-    // what breaks them. An environment value is unioned in, not substituted.
+    // 始终设置 no_proxy：把上面这些主机留在内核路径中，
+    // 正是让它们出问题的原因。环境变量里的值会并入，而不是被替换。
     const bypass = existingNoProxy === ''
       ? DEFAULT_NO_PROXY
       : [...DEFAULT_NO_PROXY, ...existingNoProxy.split(',').map((item) => item.trim()).filter(Boolean)];
@@ -2738,13 +2738,13 @@ async function loadHttpProxy() {
       try {
         candidates.push(createRequire(entry).resolve('@deepseek-ai/dsh-http-proxy'));
       } catch {
-        // The global installation layout differs; try the remaining candidates.
+        // 全局安装的目录布局不一样；继续尝试剩下的候选路径。
       }
     }
     try {
       candidates.push(fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-http-proxy')));
     } catch {
-      // Not installed as a direct dependency of this bundle.
+      // 不是作为本 bundle 的直接依赖安装的。
     }
 
     const seen = new Set();
@@ -2755,7 +2755,7 @@ async function loadHttpProxy() {
         const module = await import(pathToFileURL(candidate).href);
         if (typeof module.installProxyFromEnvironment === 'function') return module;
       } catch {
-        // Try the next candidate.
+        // 尝试下一个候选。
       }
     }
     throw new Error('无法加载 DSH 的 http-proxy 模块，外网路由未启用');
@@ -2835,22 +2835,22 @@ function readBody(req, maxBytes) {
 }
 
 /**
- * Read a response body with a hard byte cap.
+ * 以硬性字节上限读取响应体。
  *
- * Takes the `IncomingMessage` a pinned request produced (a Node readable, not a
- * WHATWG `Response`), so it reads via `for await` and destroys the socket as soon
- * as the cap is crossed — leaving the rest of an oversized body on the wire would
- * keep the connection alive for no reason.
+ * 接收固定请求产生的 `IncomingMessage`（Node 可读流，不是
+ * WHATWG `Response`），因此通过 `for await` 读取，并在超过上限时
+ * 立刻销毁套接字 —— 把超大响应体的剩余部分留在连接上
+ * 只会让连接白白保持存活。
  */
 async function readCapped(stream, maxBytes, label, timeoutMs = BODY_READ_TIMEOUT_MS, signal = undefined) {
   const length = Number(stream.headers['content-length'] ?? '');
   if (Number.isFinite(length) && length > maxBytes) throw new Error(`${label}超过 ${Math.round(maxBytes / 1024 / 1024)} MB`);
   const chunks = [];
   let size = 0;
-  // A server can send headers and then stall, which leaves `for await` blocked
-  // forever. The API queue is serial, so one stalled read wedges every later
-  // operation until the host restarts — the deadline has to be enforced here,
-  // around the read itself, not around the dial.
+  // 服务器可以发完响应头后停住不动，让 `for await` 永远阻塞。
+  // API 队列是串行的，一次停滞的读取就会卡住之后所有
+  // 操作，直到宿主重启 —— 所以截止时间必须在这里强制执行，
+  // 作用在读取本身，而不是拨号阶段。
     let timedOut = false;
     let aborted = false;
     const timer = setTimeout(() => {
@@ -2895,7 +2895,7 @@ async function readCapped(stream, maxBytes, label, timeoutMs = BODY_READ_TIMEOUT
   return decoder.decode(Buffer.concat(chunks));
 }
 
-/** Resolve after `ms` at the latest, so a stuck teardown cannot block shutdown. */
+/** 最迟在 `ms` 后 resolve，这样卡住的清理流程不会阻塞关闭。 */
 function withTimeout(promise, ms) {
   let timer = null;
   const expiry = new Promise((resolve) => {

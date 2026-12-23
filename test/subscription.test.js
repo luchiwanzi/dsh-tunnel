@@ -93,9 +93,9 @@ test('跳过缺少必要字段的节点', () => {
   const result = parseSubscription(yaml);
   assert.equal(result.nodes.length, 1);
   assert.equal(result.nodes[0].name, 'good');
-  // The sentence names the field that was actually wrong: a node missing only
-  // its port is a different problem from one speaking an unsupported protocol,
-  // and the old shared "缺少必要字段" line could not tell them apart.
+  // 这句话点出了真正出错的字段：一个只缺端口的节点
+  // 与一个使用不支持协议的节点是不同的问题，
+  // 而过去那条共用的“缺少必要字段”提示无法区分二者。
   assert.ok(result.warnings.some((w) => w.includes('已跳过') && w.includes('ss') && w.includes('port')));
 });
 
@@ -199,8 +199,8 @@ test('未知节点类型在解析期被剔除并给出可读警告', () => {
   assert.equal(result.nodes.length, 1);
   assert.equal(result.nodes[0].name, '香港 01');
   const warning = result.warnings.join(' ');
-  // The type and the node name both have to appear: the old message said only
-  // that something was skipped, which left the user with no way to find it.
+  // 类型和节点名都必须出现：旧消息只说
+  // 有东西被跳过了，用户完全无从找到它。
   assert.ok(warning.includes('quasimodo'), warning);
   assert.ok(warning.includes('未来协议'), warning);
 });
@@ -221,10 +221,10 @@ test('支持的协议类型不被误剔除', () => {
 });
 
 test('tailscale 节点不被当作未知协议剔除', () => {
-  // The pinned core accepts `tailscale` (measured on v1.19.33), and real
-  // tailscale entries carry no server/port at all. Both halves matter: a
-  // whitelist that omits the type drops a working node, and one that keeps it
-  // but still demands server/port drops it one step later.
+  // 固定版本内核接受 `tailscale`（在 v1.19.33 上实测），而真实的
+  // tailscale 条目根本不带 server/port。两半都很重要：
+  // 白名单漏掉这个类型会丢掉一个能用的节点，而保留它
+  // 却仍然强求 server/port 则会在下一步把它丢掉。
   const yaml = [
     'proxies:',
     '  - {name: "TS 出口", type: tailscale, "private-key": "tskey-auth-abc"}',
@@ -238,9 +238,9 @@ test('tailscale 节点不被当作未知协议剔除', () => {
 });
 
 test('警告中的节点名不携带控制字符', () => {
-  // The name comes straight from the provider's YAML. It reaches the settings
-  // page and the log, so an embedded ESC/BEL must not survive: React escapes
-  // the markup, but the terminal does not.
+  // 这个名字直接来自服务商的 YAML。它会到达设置页
+  // 和日志，所以内嵌的 ESC/BEL 绝不能存活下来：React 会转义
+  // 标记，但终端不会。
   const yaml = [
     'proxies:',
     '  - {name: "bad\\u001b[31mNode\\u0007", type: quasimodo, server: 1.2.3.4, port: 443}',

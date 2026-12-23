@@ -7,13 +7,13 @@ import {
 } from '../lib/redirect-policy.js';
 
 /**
- * Redirect policy is security-relevant: a subscription link is followed by hand
- * so every hop can be re-validated, which makes the loop itself the place where
- * a hostile server could hold the fetch open, downgrade transport, or pivot the
- * scheme. These tests pin each rule without touching the network.
+ * 重定向策略与安全相关：订阅链接由调用方手动跟随，
+ * 所以每一跳都能重新验证，这也让循环本身成为
+ * 恶意服务器可能拖住拉取、降级传输或改换
+ * 协议的地方。这些测试在不触及网络的情况下固定住每条规则。
  */
 
-/** A visited set already holding `url`. */
+/** 一个已经包含 `url` 的 visited 集合。 */
 function visitedWith(url) {
   return new Set([normalizeForVisit(new URL(url))]);
 }
@@ -51,7 +51,7 @@ test('the hop limit is enforced', () => {
   const atLimit = resolveRedirect(current, 'https://b.example/', new Set(), MAX_REDIRECT_HOPS);
   assert.equal(atLimit.action, 'stop');
   assert.equal(atLimit.reason, 'too-many-hops');
-  // One hop before the limit still follows.
+  // 距离上限还有一跳时仍然跟随。
   const beforeLimit = resolveRedirect(current, 'https://b.example/', new Set(), MAX_REDIRECT_HOPS - 1);
   assert.equal(beforeLimit.action, 'follow');
 });
@@ -88,8 +88,8 @@ test('a chain returning to a visited URL is a loop', () => {
 
 test('cycle detection ignores cosmetic differences', () => {
   const current = new URL('https://a.example/second');
-  // Same target as the visited entry, spelled differently: upper-case host,
-  // explicit default port, and a fragment that never reaches the server.
+  // 与已访问条目相同的目标，只是写法不同：大写主机名、
+  // 显式默认端口，以及一个永远不会到达服务器的片段。
   const visited = visitedWith('https://a.example/first');
   const decision = resolveRedirect(current, 'https://A.EXAMPLE:443/first#section', visited, 1);
   assert.equal(decision.action, 'stop');
@@ -102,12 +102,12 @@ test('normalizeForVisit drops the fragment, lowercases the host, and elides defa
     'https://a.example/x',
   );
   assert.equal(normalizeForVisit(new URL('http://a.example:80/x')), 'http://a.example/x');
-  // A non-default port is part of the identity and must be kept.
+  // 非默认端口是身份的一部分，必须保留。
   assert.equal(normalizeForVisit(new URL('https://a.example:8443/x')), 'https://a.example:8443/x');
 });
 test('missing and invalid Location are reported as their own reasons', () => {
-  // These used to fall through as "return the 302 to the caller", which the
-  // caller then reported as an empty body — a different problem entirely.
+  // 这些情况过去会落到“把 302 原样返回给调用方”，
+  // 调用方随后把它报告为空响应体 —— 完全是另一个问题。
   const current = new URL('https://a.example/x');
   const visited = new Set([normalizeForVisit(current)]);
   assert.equal(resolveRedirect(current, undefined, visited, 0).reason, 'missing-location');

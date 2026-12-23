@@ -4,20 +4,20 @@ import { createServer } from 'node:http';
 import { parseUserinfo } from '../lib/subscription.js';
 
 /**
- * The subscription-update path, end to end.
+ * 订阅更新路径的端到端验证。
  *
- * This file exists because the `lib/`-level tests could not catch a regression
- * that broke every subscription update: `updateSubscription` still read the
- * response headers with `headers.get()` after `fetchSubscription` had started
- * returning Node's plain header object. The content downloaded and parsed fine,
- * then the very last line threw a TypeError — so nothing was saved and the user
- * saw a stack-trace-shaped message.
+ * 这个文件的存在，是因为 `lib/` 层的测试没能抓住一次
+ * 破坏所有订阅更新的回归：在 `fetchSubscription` 开始
+ * 返回 Node 普通响应头对象之后，`updateSubscription` 仍在用
+ * `headers.get()` 读取响应头。内容下载和解析都正常，
+ * 然后在最后一行抛出 TypeError —— 什么都没保存下来，
+ * 用户看到的是一段像堆栈跟踪的错误信息。
  *
- * These tests drive the same shape of value `fetchSubscription` now returns and
- * assert that the header read, the body read and the timeout all behave.
+ * 这些测试驱动 `fetchSubscription` 现在返回的同类值，
+ * 并断言响应头读取、响应体读取和超时行为都符合预期。
  */
 
-/** Start a server that answers once with the given headers and body. */
+/** 启动一个只应答一次的服务器，使用给定的响应头和响应体。 */
 async function subscriptionServer(headers, body) {
   const server = createServer((req, res) => {
     res.writeHead(200, headers);
@@ -28,8 +28,8 @@ async function subscriptionServer(headers, body) {
 }
 
 test('subscription-userinfo is read with bracket access, not headers.get()', () => {
-  // Node's IncomingMessage.headers is a plain object. `.get` is undefined there,
-  // and calling it threw on every successful update.
+  // Node 的 IncomingMessage.headers 是普通对象，`.get` 在那里是 undefined，
+  // 调用它会在每次成功更新时抛错。
   const headers = { 'subscription-userinfo': 'upload=1; download=2; total=3; expire=4' };
   assert.equal(typeof headers.get, 'undefined');
 
@@ -63,9 +63,9 @@ test('the body of a real response can be read with for-await', async () => {
 });
 
 test('a body that stalls after the headers is abandoned on the read timeout', async () => {
-  // A server that sends headers and a partial body, then holds the connection.
-  // Without a read timeout the for-await below never settles, and because the
-  // plugin's API queue is serial, that wedges every later operation.
+  // 一个发完响应头和部分响应体后就扣住连接的服务器。
+  // 没有读取超时，下面的 for-await 永远不会落定，而由于
+  // 插件的 API 队列是串行的，这会卡住之后所有操作。
   const server = createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/yaml', 'content-length': '9999' });
     res.write('partial');
@@ -73,7 +73,7 @@ test('a body that stalls after the headers is abandoned on the read timeout', as
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
 
-  /** The same guard `readCapped` applies, exercised without its byte cap. */
+  /** 与 `readCapped` 相同的守卫，只是不启用字节上限来测试。 */
   async function readWithTimeout(stream, timeoutMs) {
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -100,7 +100,7 @@ test('a body that stalls after the headers is abandoned on the read timeout', as
     ]);
     const started = Date.now();
     await assert.rejects(() => readWithTimeout(res, 400), /read timeout/);
-    // It must give up near the timeout, not hang.
+    // 它必须在超时附近放弃，而不是一直挂住。
     assert.ok(Date.now() - started < 3000, 'the stalled read must not hang');
   } finally {
     server.close();

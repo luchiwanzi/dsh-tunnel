@@ -537,10 +537,10 @@ window.__ModuleLoader__.load({
       }, [busy, backendConnecting, egressChecking]);
 
       const working = busy !== '';
-      // The first connect provisions the routing databases (tens of megabytes)
-      // before the core can start, so it legitimately sits in `preparing` for a
-      // while. Saying so up front is the difference between "it is working" and
-      // "it is stuck" for someone watching a spinner.
+      // 首次连接需要先准备路由数据库（多达几十 MB），
+      // 内核在那之后才能启动，所以它会合理地停留在 `preparing` 状态
+      // 一段时间。提前把这一点说清楚，对盯着加载动画的人来说，就是“正在工作”
+      // 与“卡住了”的区别。
       const firstRun = snapshot?.geodataReady === false;
       const status =
         connected
@@ -712,20 +712,20 @@ window.__ModuleLoader__.load({
           setError(t('directDuplicate'));
           return;
         }
-        // The host decides what is a valid entry, and the browser does not try
-        // to guess first.
+        // 宿主负责判断什么样的条目才有效，浏览器不会
+        // 抢先做猜测。
         //
-        // An earlier version duplicated the test here with its own regex, and
-        // the two drifted apart immediately: "999.1.1.1" and "1.2.3.4/99"
-        // passed the browser and were dropped by the host (the user saw "added"
-        // and nothing appeared), while "2001:db8::1" — a perfectly good bare
-        // IPv6 address — was rejected by the browser before it ever reached the
-        // host. Two implementations of one rule is two chances to be wrong;
-        // keeping the check in one place is what stops it happening again.
+        // 早先的版本在这里用自己的一套正则又实现了一遍校验，
+        // 两者很快就出现了偏差："999.1.1.1" 和 "1.2.3.4/99"
+        // 能通过浏览器，却被宿主丢弃（用户看到“已添加”，
+        // 实际上什么也没出现），而 "2001:db8::1" —— 一个完全合法的裸
+        // IPv6 地址 —— 还没到宿主就被浏览器拒绝了。
+        // 同一条规则有两份实现，就有两次出错的机会；
+        // 把校验集中在一处，才是防止问题重演的办法。
         //
-        // So the request carries the candidate list, the host filters it, and
-        // the reply is the truth. If the entry did not survive, say so instead
-        // of reporting success.
+        // 所以请求会带上候选列表，由宿主过滤，
+        // 返回的回复才是事实。如果条目没有被保留，就直说，
+        // 而不是报告成功。
         const data = await perform('direct', () =>
           request('setDirectHosts', { directHosts: [...current, raw] }),
         );

@@ -1,5 +1,5 @@
 // 最小 React 运行时 —— 只实现 client.js 实际用到的四个 API：
-// createElement / useState / useMemo / useEffect。
+// 即 createElement / useState / useMemo / useEffect。
 //
 // 为什么不用真 React：这个仓库的测试不装浏览器依赖，而这里要验证的是
 // client.js 自己的状态机（轮询、取消、出口降级渲染），不是 React 的行为。
