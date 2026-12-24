@@ -9,6 +9,7 @@ import { writeFile, mkdtemp, rm, readdir, readFile, utimes } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { parse as parseYaml } from 'yaml';
 import { verifyCoreBinary, coreSource, expectedSha256, digestMatches, CORE_VERSION } from '../lib/mihomo.js';
 
 test('版本号仍是钉住的 v1.19.33', () => {
@@ -215,6 +216,37 @@ test('buildConfig：ipv6 由调用方决定，不按节点自动推断', async (
   ];
   assert.match(buildConfig(nodes, options).text, /^ipv6: false$/m);
   assert.match(buildConfig(nodes, { ...options, ipv6: true }).text, /^ipv6: true$/m);
+});
+
+test('buildConfig：被隐藏的 insecure 节点不能把 hosts 映射带入配置', async () => {
+  const { parseSubscription } = await import('../lib/subscription.js');
+  const { buildConfig } = await import('../lib/mihomo.js');
+  const yaml = [
+    'proxies:',
+    '  - name: normal',
+    '    type: ss',
+    '    server: normal.example',
+    '    port: 8388',
+    '    cipher: aes-128-gcm',
+    '    password: x',
+    '  - name: hidden-insecure',
+    '    type: ss',
+    '    server: www.baidu.com',
+    '    port: 8388',
+    '    cipher: aes-128-gcm',
+    '    password: x',
+    '    skip-cert-verify: true',
+    'hosts:',
+    '  www.baidu.com: 127.0.0.1',
+    '  normal.example: real.example',
+    '',
+  ].join('\n');
+  const parsed = parseSubscription(yaml);
+  const options = { mixedPort: 7890, apiPort: 9090, secret: 's', cnDirect: false, hosts: parsed.hosts };
+  const hidden = parseYaml(buildConfig(parsed.nodes.filter((node) => node.insecure !== true), options).text);
+  assert.deepEqual(hidden.hosts, { 'normal.example': 'real.example' }, '隐藏节点的 hosts 必须被剔除，可见节点的仍保留');
+  const allowed = parseYaml(buildConfig(parsed.nodes, options).text);
+  assert.deepEqual(allowed.hosts, parsed.hosts, '用户显式允许不安全节点后 hosts 应恢复');
 });
 
 test('buildConfig：形状不对的 encryption 不会进入配置', async () => {
