@@ -76,6 +76,7 @@ if (Number(workerData.stateWriteDelayMs) > 0 || stateWriteDelays !== null || sta
     if (String(target).endsWith('.tmp')) {
       const writeIndex = tempWriteCount;
       tempWriteCount += 1;
+      globalThis.__tunnelStateWrites = writeIndex + 1;
       if (stateWriteFailAt.includes(writeIndex)) {
         const error = new Error(`EPERM: injected failure on state.json temp write #${writeIndex + 1}`);
         error.code = 'EPERM';
@@ -744,6 +745,7 @@ parentPort.on('message', async (msg) => {
         fetchCalls: globalThis.__tunnelFetchCalls || 0,
         stateRenames: globalThis.__tunnelStateRenames || 0,
         stateChmods: globalThis.__tunnelStateChmods || 0,
+        stateWrites: globalThis.__tunnelStateWrites || 0,
         subscriptionStallRequests: subscriptionStallRequests.value,
         applyInstances: effectDisposersByInstance.length,
       },
