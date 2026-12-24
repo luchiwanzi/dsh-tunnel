@@ -120,6 +120,7 @@ window.__ModuleLoader__.load({
       directRemove: 'Remove',
       directInvalid: 'That is neither a hostname nor an IP address.',
       directDuplicate: 'Already in the list.',
+      directLimit: 'The direct list is full (200 entries).',
       directSaved: 'Direct list updated.',
       directNeedsDisconnect: 'Disconnect before changing the direct list.',
       directNote: 'Changes apply on the next connection.',
@@ -242,6 +243,7 @@ window.__ModuleLoader__.load({
       directRemove: '删除',
       directInvalid: '既不是域名也不是 IP 地址。',
       directDuplicate: '已在列表中。',
+      directLimit: '直连名单已满（最多 200 条）。',
       directSaved: '直连名单已更新。',
       directNeedsDisconnect: '请先断开连接，再修改直连名单。',
       directNote: '下次连接时生效。',
@@ -1335,8 +1337,13 @@ window.__ModuleLoader__.load({
         );
         if (!data) return;
         const accepted = data.state?.directHosts ?? [];
-        if (!accepted.includes(raw)) {
-          setError(t('directInvalid'));
+        if (accepted.length <= current.length) {
+          // 后端负责规范化（如去掉前导点）和截断；用条目数判断是否真的新增，
+          // 不要拿原始输入做 includes。未新增时再区分重复、已满和格式无效。
+          const normalized = raw.replace(/^\./, '');
+          if (accepted.includes(normalized)) setError(t('directDuplicate'));
+          else if (accepted.length >= 200) setError(t('directLimit'));
+          else setError(t('directInvalid'));
           return;
         }
         setDirectDraft('');
