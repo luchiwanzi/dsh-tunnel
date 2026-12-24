@@ -370,6 +370,37 @@ test('点一次「连接」只能触发一次出口检测：前端不能再额�
   }
 });
 
+test('主连接/断开按钮必须共用稳定 key（防止状态切换重建按钮丢焦点）', async () => {
+  const harness = mountSettings((body) => {
+    if (body.action === 'connect') {
+      return baseState({
+        phase: 'connected',
+        connected: true,
+        port: 17900,
+        egress: { status: 'ok', message: null, latencyMs: 10 },
+      });
+    }
+    return baseState();
+  });
+  try {
+    await harness.view.flush();
+    const connect = findByText(harness.view.tree, '连接');
+    assert.ok(connect !== null, '前提：未连接时有「连接」主按钮');
+    assert.equal(connect.props.key, 'primary-action', '连接分支必须使用稳定的 primary-action key');
+    connect.props.onClick();
+    await harness.view.flush();
+    const disconnect = findByText(harness.view.tree, '断开');
+    assert.ok(disconnect !== null, '前提：连接成功后主按钮切换为「断开」');
+    assert.equal(
+      disconnect.props.key,
+      connect.props.key,
+      '连接/断开分支必须共用同一个 key，状态切换才能复用同一个 DOM 按钮、不丢键盘焦点',
+    );
+  } finally {
+    harness.restore();
+  }
+});
+
 test('出口探测失败时只出现黄色降级提示，不出现红色「操作失败」（P1）', async () => {
   const harness = mountSettings(null, 'zh', (body, _count, requests) => {
     if (body.action === 'connect') {

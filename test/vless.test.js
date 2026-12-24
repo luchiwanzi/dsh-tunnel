@@ -17,7 +17,7 @@ test('encryption：内核接受的形状原样保留', () => {
     `mlkem768x25519plus.native.0rtt.${KEY32}`,
     `mlkem768x25519plus.random.0rtt.${KEY32}`, // 官方推荐的抗检测模式
     `mlkem768x25519plus.xorpub.1rtt.${KEY32}`,
-    `mlkem768x25519plus.native.0rtt.${KEY32}.100-111-1111`, // tail padding
+    `mlkem768x25519plus.native.0rtt.${KEY32}.100-111-1111`, // 尾部填充
     `mlkem768x25519plus.native.0rtt.${KEY32}.${KEY32}`, // 多密钥链
   ];
   for (const value of accepted) {

@@ -523,7 +523,7 @@ globalThis.__tunnelTriggerShutdown = () => {
       const result = fn();
       if (result !== undefined && typeof result.catch === 'function') result.catch(() => {});
     } catch {
-      // ignore
+      // 忽略
     }
   }
 };

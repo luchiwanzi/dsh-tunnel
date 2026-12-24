@@ -1,4 +1,4 @@
-// Flat ESLint config for the DSH VPN plugin (native ESM, plain JS).
+// DSH VPN 插件的 ESLint 扁平配置（原生 ESM，纯 JavaScript）。
 import js from '@eslint/js';
 import globals from 'globals';
 

@@ -1,16 +1,16 @@
-// Packaging invariants.
+// 打包不变量。
 //
-// Three files decide whether a profile can load this plugin, and all three must
-// agree on one identifier:
+// 有三个文件决定一个 profile 能否加载这个插件，它们必须
+// 对同一个标识符达成一致：
 //
-//   package.json      -> "name" is the specifier the profile resolves the host half by
-//   cordis.patch.yml  -> the insert row's "name" is that same specifier
-//   client.js         -> __ModuleLoader__.load({ id }) must equal it, or the
-//                        browser half registers under an id nobody asked for
+// package.json      -> "name" 是 profile 解析宿主端时使用的说明符
+// cordis.patch.yml  -> insert 行的 "name" 也是同一个说明符
+// client.js         -> __ModuleLoader__.load({ id }) 必须与它相等，否则
+// 浏览器端会注册到一个没人请求的 id 下
 //
-// A mismatch is silent for the host half ("Cannot find package") and silent for
-// the browser half ("loaded without registering"), and both surface as the same
-// user-visible symptom: the plugin claims it installed, then does nothing.
+// 不一致时，宿主端是无声的（"Cannot find package"），浏览器端
+// 也是无声的（"loaded without registering"），而两者表面上都会表现为
+// 同一个用户可见症状：插件声称安装成功，却什么也不做。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -23,7 +23,7 @@ const pkg = JSON.parse(read('package.json'));
 
 const unquote = (value) => value.trim().replace(/^['"]|['"]$/g, '');
 
-/** Pull the "insert" rows of cordis.patch.yml, keeping only their id and name. */
+/** 取出 cordis.patch.yml 里的 "insert" 行，只保留它们的 id 和 name。 */
 function insertRows(text) {
   const rows = [];
   let current;

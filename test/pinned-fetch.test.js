@@ -4,20 +4,20 @@ import { createServer } from 'node:http';
 import { pinnedFetch, pinnedFetchAny } from '../lib/pinned-fetch.js';
 
 /**
- * DNS rebinding: the guard resolves a hostname and checks the answers, then the
- * connection must go to *that* address. A plain `fetch()` resolves the name a
- * second time, so a record that changes between the two lookups lets a checked
- * public name land on loopback. These tests pin the connection instead.
+ * DNS 重绑定：守卫解析主机名并检查应答，之后的连接
+ * 必须发往**那个**地址。普通 `fetch()` 会再次解析名字，
+ * 所以两次查询之间发生变化的记录，会让一个检查过的
+ * 公网名字落到回环地址上。这些测试固定住连接目标。
  */
 
-/** Start a local server and hand back its port. */
+/** 启动一个本地服务器并返回它的端口。 */
 async function localServer(handler) {
   const server = createServer(handler);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   return { server, port: server.address().port };
 }
 
-/** Read a stream to a string. */
+/** 把流读成字符串。 */
 async function drain(stream) {
   let body = '';
   for await (const chunk of stream) body += chunk;
@@ -30,8 +30,8 @@ test('pinnedFetch connects to the given address, not a fresh DNS answer', async 
     res.end('INTERNAL');
   });
   try {
-    // The URL names a host that does not exist; the pinned address is what we
-    // dial, so resolution never happens and the request still succeeds.
+    // URL 指向一个并不存在的主机；我们拨号的是固定的
+    // 地址，所以不会发生解析，请求依然成功。
     const url = new URL(`http://rebind.invalid:${port}/secret`);
     const response = await pinnedFetch(url, '127.0.0.1', 4);
     assert.equal(response.statusCode, 200);
@@ -52,8 +52,8 @@ test('pinnedFetch preserves the original Host header', async () => {
     const url = new URL(`http://subscription.example:${port}/nodes`);
     const response = await pinnedFetch(url, '127.0.0.1', 4);
     await drain(response);
-    // Virtual hosting and subscription endpoints key on this; pinning must not
-    // rewrite it to the IP.
+    // 虚拟主机和订阅端点依赖这一点；固定地址绝不能
+    // 把它改写为 IP。
     assert.equal(seenHost, `subscription.example:${port}`);
   } finally {
     server.close();
@@ -85,7 +85,7 @@ test('pinnedFetch does not follow redirects on its own', async () => {
   try {
     const url = new URL(`http://host.example:${port}/`);
     const response = await pinnedFetch(url, '127.0.0.1', 4);
-    // Manual redirection is the caller's contract: every hop is re-validated.
+    // 手动重定向是调用方的契约：每一跳都要重新验证。
     assert.equal(response.statusCode, 302);
     assert.equal(response.headers.location, 'http://elsewhere.example/');
     response.resume();
@@ -116,8 +116,8 @@ test('pinnedFetch forwards caller headers and keeps the Host it was given', asyn
 });
 
 test('pinnedFetch rejects when the address refuses the connection', async () => {
-  // Port 1 on loopback: nothing listens, so the dial fails rather than silently
-  // falling back to a fresh resolution.
+  // 回环地址上的 1 号端口没有进程监听，所以拨号会失败，
+  // 而不是悄悄回退到一次新的解析。
   const url = new URL('http://host.example:1/');
   await assert.rejects(() => pinnedFetch(url, '127.0.0.1', 4));
 });
@@ -129,10 +129,10 @@ test('pinnedFetch keeps Host and authority consistent (Node rejects a mismatch)'
     res.end('ok');
   });
   try {
-    // Regression: an earlier implementation rewrote options.host to the IP while
-    // leaving the Host header as the hostname, and Node refused the request with
-    // ERR_INVALID_ARG_VALUE ("Host in options.headers must match the request
-    // authority"). Redirecting the socket instead keeps both consistent.
+    // 回归：早先的实现会把 options.host 改写为 IP，同时
+    // 又把 Host 请求头留作主机名，Node 因此以
+    // ERR_INVALID_ARG_VALUE 拒绝请求（"Host in options.headers must match the request
+    // authority"）。改为重定向套接字后两者保持一致。
     const url = new URL(`http://real-name.example:${port}/`);
     const response = await pinnedFetch(url, '127.0.0.1', 4);
     await drain(response);
@@ -148,8 +148,8 @@ test('pinnedFetchAny falls back to the next validated address when one is unreac
     res.end('REACHED');
   });
   try {
-    // The first entry dials a port nothing listens on, so the dial fails with a
-    // coded error and the chain moves on. The second is the live server.
+    // 第一个条目拨号到一个无人监听的端口，所以拨号会以带
+    // 错误码的失败告终，链路前进到下一个。第二个才是活着的服务器。
     const url = new URL(`http://multi.example:${port}/`);
     const response = await pinnedFetchAny(
       url,
@@ -180,7 +180,7 @@ test('pinnedFetchAny tries every address and reports all failures', async () => 
   ).catch((caught) => caught);
   assert.ok(error instanceof Error);
   assert.match(error.message, /所有地址均无法连接/);
-  // Both addresses are named, so a support report can tell which were tried.
+  // 两个地址都会被点名，这样支持报告就能看出尝试过哪些。
   assert.match(error.message, /127\.0\.0\.1/);
   assert.match(error.message, /127\.0\.0\.2/);
 });
@@ -196,14 +196,14 @@ test('pinnedFetchAny does not fall back when a response was received', async () 
   let hits = 0;
   const { server, port } = await localServer((req, res) => {
     hits += 1;
-    // A 404 is still an answer; it must not be masked by a second attempt.
+    // 404 仍然是一个答复；它不能被第二次尝试掩盖。
     res.writeHead(404);
     res.end('nope');
   });
   try {
     const url = new URL(`http://answer.example:${port}/`);
-    // Both entries point at the same live server, so a fallback would show up as
-    // a second hit. One request is the contract.
+    // 两个条目都指向同一个活着的服务器，所以一旦发生回退
+    // 就会表现为第二次命中。只请求一次才是契约。
     const response = await pinnedFetchAny(url, [
       { address: '127.0.0.1', family: 4 },
       { address: '127.0.0.1', family: 4 },
@@ -217,8 +217,8 @@ test('pinnedFetchAny does not fall back when a response was received', async () 
 });
 
 test('https pinning keeps SNI and certificate validation on the original hostname', async () => {
-  // The connector seam lets us assert what TLS would be asked to verify without
-  // standing up a certificate authority.
+  // 连接器接缝让我们不用真的搭起证书颁发机构，
+  // 就能断言 TLS 会被要求校验什么。
   const dialled = [];
   const connectors = {
     net: () => {
@@ -226,7 +226,7 @@ test('https pinning keeps SNI and certificate validation on the original hostnam
     },
     tls: (options, callback) => {
       dialled.push(options);
-      // Fail the handshake deliberately: this test is about the parameters.
+      // 故意让握手失败：这个测试关注的是参数。
       const error = new Error('handshake skipped');
       error.code = 'ETEST';
       callback(error);
@@ -239,11 +239,11 @@ test('https pinning keeps SNI and certificate validation on the original hostnam
 
   assert.equal(dialled.length, 1);
   const options = dialled[0];
-  // The socket goes to the validated IP...
+  // 套接字发往验证过的 IP……
   assert.equal(options.host, '93.184.216.34');
   assert.equal(options.family, 4);
   assert.equal(options.port, 443);
-  // ...while SNI and the certificate check stay on the name the user typed.
+  // ……而 SNI 和证书校验仍然使用用户输入的名字。
   assert.equal(options.servername, 'subscription.example');
 });
 
@@ -280,12 +280,12 @@ test('an IP-literal https URL omits SNI instead of setting an invalid name', asy
       return { on() {}, destroy() {} };
     },
   };
-  // RFC 6066 forbids an IP in SNI; Node warns (DEP0123) and will ignore it.
+  // RFC 6066 禁止 SNI 中出现 IP；Node 会警告（DEP0123）并忽略它。
   await pinnedFetch(new URL('https://1.1.1.1/x'), '1.1.1.1', 4, { connectors }).catch(() => {});
   assert.equal(dialled.length, 1);
   assert.equal(dialled[0].servername, undefined);
 
-  // An IPv6 literal keeps its brackets in URL.hostname, which is not a name either.
+  // IPv6 字面量在 URL.hostname 里会保留方括号，那同样不是合法名字。
   dialled.length = 0;
   await pinnedFetch(new URL('https://[2606:4700::1]/x'), '2606:4700::1', 6, { connectors }).catch(() => {});
   assert.equal(dialled.length, 1);
@@ -309,8 +309,8 @@ test('a named https URL still sets SNI', async () => {
 });
 
 test('a TLS handshake failure is surfaced, not retried as an unreachable address', async () => {
-  // A certificate mismatch fails identically for every address of the name, so
-  // retrying would bury the real cause. Only dial failures fall through.
+  // 证书不匹配对同一个名字的所有地址都会以同样方式失败，所以
+  // 重试只会掩盖真正的原因。只有拨号失败才会落到下一个地址。
   let attempts = 0;
   const connectors = {
     net: () => { throw new Error('unused') },
@@ -353,19 +353,19 @@ test('a dial failure still falls through to the next address', async () => {
   assert.match(error.message, /所有地址均无法连接/);
 });
 test('an unroutable address is abandoned per-attempt, not at the caller timeout', async () => {
-  // An address family with no route hangs instead of failing. Without a
-  // per-attempt bound, a hostname with both families takes as long as every
-  // unreachable address in turn — the whole fetch then times out even though a
-  // reachable address was in the list.
+  // 没有路由的地址族会挂住而不是失败。没有
+  // 单次尝试上限时，一个同时有两族地址的主机名会依次耗在
+  // 每个不可达地址上 —— 即使列表里有可达地址，
+  // 整个 fetch 也会超时。
   //
-  // The connector only has to *not connect*: the wrapper itself turns the
-  // per-attempt abort into a callback with an ABORT_ERR, which is what makes the
-  // chain move on. A stub that connected instantly would never exercise it.
+  // 连接器只需要**不连上**：包装层自己会把单次尝试的
+  // 中止转成带 ABORT_ERR 的回调，正是它让
+  // 链路继续前进。一个立即连上的桩永远覆盖不到这条路径。
   let attempts = 0;
   const connectors = {
     net: () => {
       attempts += 1;
-      // Never call back: the dial hangs, exactly like an unroutable address.
+      // 永远不回调：拨号挂住，就像不可路由的地址一样。
       return { on() {}, destroy() {} };
     },
     tls: () => { throw new Error('unused') },
@@ -382,8 +382,8 @@ test('an unroutable address is abandoned per-attempt, not at the caller timeout'
     [{ address: '2001:db8::1', family: 6 }, { address: '1.1.1.1', family: 4 }],
     { connectors, dialTimeoutMs },
   ).catch(() => {});
-  // The first address must be abandoned on the per-attempt budget, so the second
-  // one is reached well before any caller-level timeout.
+  // 第一个地址必须在单次尝试预算耗尽时被放弃，这样
+  // 第二个地址会在任何调用方级超时之前被尝试到。
   assert.equal(attempts, 2, 'the hanging address must not block the next one');
   assert.ok(Date.now() - started < 3_000, 'the chain must not wait out a caller timeout');
 });
