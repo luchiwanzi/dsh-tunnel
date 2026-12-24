@@ -12,6 +12,12 @@ on:
         type: boolean
         default: true
 
+# 同一时间只允许一个 Publish 运行；新提交排队等待旧运行结束，不会并行发布导致
+# npm latest 回退，也不取消已经在进行的发布（避免留下半发布的 Release）。
+concurrency:
+  group: publish-main
+  cancel-in-progress: false
+
 jobs:
   publish:
     name: Publish to npm if version changed
@@ -19,8 +25,42 @@ jobs:
     if: github.repository_owner == 'luchiwanzi'
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
+
+      # CI 与 Publish 都由 push main 独立触发：这里必须等待同一提交的 CI
+      # 完整矩阵（Ubuntu + Windows）结束且成功，不能只靠本 job 在 Ubuntu
+      # 重跑的测试，否则 Windows 专属回归会被直接发布到 npm。
+      - name: 等待本提交 CI 全部通过
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for ATTEMPT in $(seq 1 90); do
+            STATE=$(gh run list --workflow=ci.yml --commit "$GITHUB_SHA" --event push --limit 1 \
+              --json status,conclusion --jq '.[0] | "\(.status) \(.conclusion // "")"' 2>/dev/null || true)
+            case "$STATE" in
+              "completed success")
+                echo "本提交 $GITHUB_SHA 的 CI 已全部通过"
+                exit 0
+                ;;
+              "completed "*)
+                echo "本提交 $GITHUB_SHA 的 CI 未通过：$STATE"
+                exit 1
+                ;;
+              "")
+                echo "第 $ATTEMPT/90 次：尚未找到本提交的 CI 运行，等待..."
+                ;;
+              *)
+                echo "第 $ATTEMPT/90 次：CI 状态 $STATE"
+                ;;
+            esac
+            sleep 10
+          done
+          echo "等待本提交 CI 超时"
+          exit 1
 
       - uses: pnpm/action-setup@v4
         with:
