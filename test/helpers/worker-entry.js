@@ -617,7 +617,7 @@ if (Number(workerData.leftoverProxyDisposeDelayMs) > 0) {
   };
 }
 
-function call(body) {
+function call(body, peerOverride = undefined) {
   return new Promise((resolve) => {
     const payload = Buffer.from(JSON.stringify(body));
     const req = Readable.from([payload]);
@@ -632,7 +632,11 @@ function call(body) {
         resolve(JSON.parse(text));
       },
     };
-    apiHandler(req, res, workerData.connectionApi === 'dsh3' ? { principal: { kind: workerData.connectionPeerKind || 'owner' } } : undefined);  });
+    const peer = peerOverride !== undefined
+      ? peerOverride
+      : (workerData.connectionApi === 'dsh3' ? { principal: { kind: workerData.connectionPeerKind || 'owner' } } : undefined);
+    apiHandler(req, res, peer);
+  });
 }
 
 parentPort.on('message', async (msg) => {
@@ -772,6 +776,17 @@ parentPort.on('message', async (msg) => {
   if (msg.type === 'sleep') {
     await new Promise((r) => setTimeout(r, msg.ms));
     parentPort.postMessage({ id: msg.id, result: { ok: true } });
+    return;
+  }
+  if (msg.type === 'waitReady') {
+    try {
+      // 仅启动屏障使用 owner peer：鉴权拒绝会在 await ready 之前提前返回，不能
+      // 拿普通请求来等初始状态。t.call() 仍按 workerData 配置的鉴权模式执行。
+      const result = await call({ action: 'state' }, { principal: { kind: 'owner' } });
+      parentPort.postMessage({ id: msg.id, result });
+    } catch (error) {
+      parentPort.postMessage({ id: msg.id, error: failure(error) });
+    }
     return;
   }
   try {

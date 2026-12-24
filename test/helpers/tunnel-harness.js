@@ -23,8 +23,6 @@ export const demoNode = {
   cipher: 'aes-128-gcm', password: 'x',
 };
 
-const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-
 export async function boot({
   nodes = [demoNode],
   autoConnect = false,
@@ -181,7 +179,6 @@ export async function boot({
     setTimeout(() => reject(new Error('worker 启动超时')), 20000).unref?.();
   });
   await ready;
-  await delay(250);  // 让 loadState 落定
 
   const send = (msg, timeoutMs = 40000) => new Promise((resolve, reject) => {
     const id = nextId++;
@@ -195,6 +192,20 @@ export async function boot({
     });
     worker.postMessage({ id, ...msg });
   });
+
+  // worker 的 ready 只表示 apply() 同步段返回，loadState 仍在进行。专用
+  // waitReady 屏障以 owner 身份走 API handler 的 await ready（避开鉴权拒绝的
+  // 提前返回），等含 loadState 的初始化落定后再返回；固定 sleep 在慢 runner
+  // 上会让测试抢在 loadState 之前改动 state.json。
+  try {
+    const bootState = await send({ type: 'waitReady' });
+    if (bootState?.ok !== true) throw new Error(`初始状态握手失败：${JSON.stringify(bootState).slice(0, 200)}`);
+  } catch (error) {
+    // 握手失败时调用方还拿不到 t，不能把 worker 和临时目录留给后续用例。
+    await worker.terminate().catch(() => {});
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
 
   const call = (body, timeoutMs = 40000) => send({ body }, timeoutMs);
   /** 宿主 tools.register 被调用的次数与工具名（回归锁定：必须为 0）。 */
