@@ -86,6 +86,66 @@ test('clear 写盘失败时内存必须回滚（A3）', async () => {
   } finally { t.kill(); }
 });
 
+test('setIpv6 写盘失败时内存必须回滚，后续写盘不能带入失败值', async () => {
+  const t = await boot({ nodes: [demoNode] });
+  try {
+    await makeStateUnwritable(t);
+    const failed = await t.call({ action: 'setIpv6', ipv6: true });
+    assert.equal(failed.ok, false);
+    assert.equal((await t.state()).subscription.ipv6, false, '写盘失败的 ipv6 不能留在内存');
+    await restoreStateWritable(t);
+    const saved = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(saved.ok, true);
+    assert.equal((await t.disk()).ipv6, false, '后续无关写入不能把失败的 ipv6 写入磁盘');
+  } finally { t.kill(); }
+});
+
+test('setDirectHosts 写盘失败时内存必须回滚，后续写盘不能带入失败值', async () => {
+  const t = await boot({ nodes: [demoNode] });
+  try {
+    await makeStateUnwritable(t);
+    const failed = await t.call({ action: 'setDirectHosts', directHosts: ['example.com'] });
+    assert.equal(failed.ok, false);
+    assert.deepEqual((await t.state()).directHosts, [], '写盘失败的直连名单不能留在内存');
+    await restoreStateWritable(t);
+    const saved = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(saved.ok, true);
+    assert.deepEqual((await t.disk()).directHosts, [], '后续无关写入不能把失败的直连名单写入磁盘');
+  } finally { t.kill(); }
+});
+
+const unsafeNode = { ...demoNode, name: 'unsafe', insecure: true };
+
+test('setAllowInsecure 写盘失败时内存必须回滚，后续写盘不能带入失败值', async () => {
+  const t = await boot({ nodes: [demoNode, unsafeNode] });
+  try {
+    await makeStateUnwritable(t);
+    const failed = await t.call({ action: 'setAllowInsecure', allowInsecure: true });
+    assert.equal(failed.ok, false);
+    const memory = await t.state();
+    assert.equal(memory.subscription.allowInsecure, false, '写盘失败的允许不安全节点不能留在内存');
+    assert.equal(memory.nodes.find((node) => node.name === 'unsafe').hidden, true, '隐藏状态不能一起被改掉');
+    await restoreStateWritable(t);
+    const saved = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(saved.ok, true);
+    assert.equal((await t.disk()).allowInsecure, false, '后续无关写入不能把失败的 allowInsecure 写入磁盘');
+  } finally { t.kill(); }
+});
+
+test('重新开启允许不安全节点后必须清除“已隐藏”警告', async () => {
+  const t = await boot({ nodes: [demoNode, unsafeNode] });
+  try {
+    let res = await t.call({ action: 'setAllowInsecure', allowInsecure: true });
+    assert.equal(res.ok, true);
+    res = await t.call({ action: 'setAllowInsecure', allowInsecure: false });
+    assert.equal(res.ok, true);
+    assert.ok(res.state.subscription.warnings.some((item) => item.startsWith('已隐藏 1 个')), '关闭时应提示隐藏节点');
+    res = await t.call({ action: 'setAllowInsecure', allowInsecure: true });
+    assert.equal(res.ok, true);
+    assert.equal(res.state.subscription.warnings.some((item) => item.startsWith('已隐藏 ')), false, '重新开启后旧警告应消失');
+  } finally { t.kill(); }
+});
+
 test('提示文案写盘失败不能中止连接（A4）', async () => {
   const t = await boot({ fakeCore: true, missingGeodata: true, egress: 'ok' });
   try {
