@@ -157,6 +157,11 @@ export async function boot({
   let nextId = 1;
   const pending = new Map();
 
+  const cleanup = async () => {
+    await worker.terminate().catch(() => {});
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  };
+
   worker.on('message', (msg) => {
     if (msg.ready) { pending.get(0)?.resolve(msg); return; }
     const waiter = pending.get(msg.id);
@@ -178,7 +183,13 @@ export async function boot({
     pending.set(0, { resolve, reject });
     setTimeout(() => reject(new Error('worker 启动超时')), 20000).unref?.();
   });
-  await ready;
+  try {
+    await ready;
+  } catch (error) {
+    // ready 超时或 worker 启动失败时调用方还拿不到 t，不能留下 worker/临时目录。
+    await cleanup();
+    throw error;
+  }
 
   const send = (msg, timeoutMs = 40000) => new Promise((resolve, reject) => {
     const id = nextId++;
@@ -199,11 +210,13 @@ export async function boot({
   // 上会让测试抢在 loadState 之前改动 state.json。
   try {
     const bootState = await send({ type: 'waitReady' });
-    if (bootState?.ok !== true) throw new Error(`初始状态握手失败：${JSON.stringify(bootState).slice(0, 200)}`);
+    const bootPhase = bootState?.state?.phase;
+    if (bootState?.ok !== true || (bootPhase !== 'idle' && bootPhase !== 'error')) {
+      throw new Error(`初始状态握手失败（期望 state.phase 为初始化完成态）：${JSON.stringify(bootState).slice(0, 200)}`);
+    }
   } catch (error) {
     // 握手失败时调用方还拿不到 t，不能把 worker 和临时目录留给后续用例。
-    await worker.terminate().catch(() => {});
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    await cleanup();
     throw error;
   }
 
@@ -238,11 +251,7 @@ export async function boot({
   const wait = (ms) => send({ type: 'sleep', ms }, ms + 10000);
   // 每轮测试都会 mkdtemp（带两份 1.1MB 占位数据），不清理会留下几十 MB/轮。
   // terminate 是异步的，等它落定再删目录，避免和 worker 收尾竞争。
-  const kill = () => {
-    worker.terminate()
-      .catch(() => {})
-      .finally(() => { rm(dir, { recursive: true, force: true }).catch(() => {}); });
-  };
+  const kill = () => cleanup();
 
   return { call, callBatch, toolRegistrations, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode, crashCore, armSelectReload, coreStats, runtimeProbe, shutdown };
 }
