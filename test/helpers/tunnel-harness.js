@@ -158,8 +158,12 @@ export async function boot({
   const pending = new Map();
 
   const cleanup = async () => {
-    await worker.terminate().catch(() => {});
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    const problems = [];
+    try { await worker.terminate(); }
+    catch (error) { problems.push(`terminate: ${error?.message ?? error}`); }
+    try { await rm(dir, { recursive: true, force: true }); }
+    catch (error) { problems.push(`rm(${path.basename(dir)}): ${error?.message ?? error}`); }
+    if (problems.length > 0) console.warn(`[tunnel-harness] 清理失败：${problems.join('；')}`);
   };
 
   worker.on('message', (msg) => {
@@ -178,10 +182,23 @@ export async function boot({
     for (const waiter of pending.values()) waiter.reject(error);
     pending.clear();
   });
+  worker.on('exit', (code) => {
+    if (pending.size === 0) return;
+    const error = new Error(`worker 已退出（退出码 ${code}），请求未完成`);
+    for (const waiter of pending.values()) waiter.reject(error);
+    pending.clear();
+  });
 
   const ready = new Promise((resolve, reject) => {
-    pending.set(0, { resolve, reject });
-    setTimeout(() => reject(new Error('worker 启动超时')), 20000).unref?.();
+    const settle = (fn) => (value) => {
+      clearTimeout(timer);
+      pending.delete(0);
+      fn(value);
+    };
+    const waiter = { resolve: settle(resolve), reject: settle(reject) };
+    const timer = setTimeout(() => waiter.reject(new Error('worker 启动超时')), 20000);
+    timer.unref?.();
+    pending.set(0, waiter);
   });
   try {
     await ready;

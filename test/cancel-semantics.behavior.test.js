@@ -165,7 +165,8 @@ test('R-08：手动 test 失败诊断期间用户断开也必须按取消结束�
 test('R-04：外部分支拷贝进行中取消，不把 geodata 复制进内核目录且不残留 .tmp', async () => {
   const t = await boot({ fakeCore: true, egress: 'ok', externalGeodata: true });
   try {
-    // externalGeodata 模式：外部目录有 1.1MB 的 GeoSite/GeoIP，DATA_DIR 为空。
+    // externalGeodata 模式：外部 .geodata 子目录有 1.1MB 的 GeoSite/GeoIP，
+    // DATA_DIR 根目录不含这两个文件（.proxy-* 替身也在 dir 内，随清理删除）。
     // 第一个外部 geodata 的 copyFile 后 chmod 被延迟 800ms，在窗口内断开。
     const connecting = t.call({ action: 'connect' }, 15_000);
     await sleep(250);
