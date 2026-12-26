@@ -99,6 +99,10 @@ export async function boot({
   missingGeodata = false,
   // 宿主是否提供 tools 服务：present（默认，记录注册调用）或 absent。
   hostTools = 'present',
+  // 初始 loadState 失败（state.phase === 'error'）时是否允许 boot() 正常返回。
+  // 默认不允许：初始化失败必须在 boot() 阶段直接报错；只有专门验证损坏状态
+  // 启动的用例才显式传 true，并在用例里自己断言 phase/lastError。
+  allowBootError = false,
 } = {}) {
   seq += 1;
   const dir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-w' + seq + '-'));
@@ -228,8 +232,11 @@ export async function boot({
   try {
     const bootState = await send({ type: 'waitReady' });
     const bootPhase = bootState?.state?.phase;
-    if (bootState?.ok !== true || (bootPhase !== 'idle' && bootPhase !== 'error')) {
-      throw new Error(`初始状态握手失败（期望 state.phase 为初始化完成态）：${JSON.stringify(bootState).slice(0, 200)}`);
+    const bootPhaseOk = bootPhase === 'idle' || (allowBootError && bootPhase === 'error');
+    if (bootState?.ok !== true || !bootPhaseOk) {
+      const lastError = bootState?.state?.lastError;
+      const expected = allowBootError ? 'idle 或 error' : 'idle';
+      throw new Error(`初始状态握手失败（期望 state.phase 为 ${expected}，实际为 ${bootPhase ?? '未知'}）${lastError ? `：${lastError}` : `：${JSON.stringify(bootState).slice(0, 200)}`}`);
     }
   } catch (error) {
     // 握手失败时调用方还拿不到 t，不能把 worker 和临时目录留给后续用例。
