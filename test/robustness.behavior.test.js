@@ -134,6 +134,27 @@ test('读盘失败的真实原因不能被连接错误覆盖（Q5）', async () 
 
 const BROKEN_STATE = '{ this is not json';
 
+test('初始 state.json 损坏：boot() 默认必须直接报错并带出 lastError', async () => {
+  await assert.rejects(
+    boot({ rawState: BROKEN_STATE }),
+    (error) => {
+      assert.match(error.message, /初始状态握手失败/);
+      assert.match(error.message, /期望 state\.phase 为 idle/);
+      assert.match(error.message, /读取本地状态失败/, '报错必须带出真实失败原因');
+      return true;
+    },
+  );
+});
+
+test('初始 state.json 损坏：显式 allowBootError 才允许进入 error 态', async () => {
+  const t = await boot({ rawState: BROKEN_STATE, allowBootError: true });
+  try {
+    const state = await t.state();
+    assert.equal(state.phase, 'error');
+    assert.match(state.lastError ?? '', /读取本地状态失败/);
+  } finally { t.kill(); }
+});
+
 test('读盘失败态下 import 写盘失败：lastError 必须保留且内存回滚（ISSUE-07）', async () => {
   const t = await boot({ nodes: [demoNode] });
   try {

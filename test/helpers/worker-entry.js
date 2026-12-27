@@ -9,7 +9,6 @@ import { syncBuiltinESMExports } from 'node:module';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, promises as fsPromises } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -169,7 +168,8 @@ if (fakeCore) {
   // 不用联网，也不依赖本机 ~/.dsh/tunnel。
   const dummy = Buffer.alloc(1_100_000, 0);
   mkdirSync(workerData.dir, { recursive: true });
-  const geoSiteDir = workerData.externalGeodata === true ? `${workerData.dir}-geo` : workerData.dir;
+  // 放在 dir 的子目录里，而不是兄弟目录：kill() 的 recursive rm(dir) 一并清理。
+  const geoSiteDir = workerData.externalGeodata === true ? path.join(workerData.dir, '.geodata') : workerData.dir;
   mkdirSync(geoSiteDir, { recursive: true });
   if (workerData.missingGeodata !== true) {
     writeFileSync(path.join(geoSiteDir, 'GeoSite.dat'), dummy);
@@ -177,8 +177,9 @@ if (fakeCore) {
   }
   process.env.DSH_TUNNEL_GEODATA_DIR = geoSiteDir;
   if (workerData.externalGeodata === true) {
-    // 外部目录与内核 DATA_DIR 分开：内核目录为空，ensureGeodata 需走外部分支
-    // 的真实拷贝/摘要路径。R-04 取消测试靠 chmod 延迟把拷贝停在 await。
+    // 外部目录与内核 DATA_DIR 根目录分开：外部 geodata 放在 .geodata 子目录，
+    // ensureGeodata 需走外部分支的真实拷贝/摘要路径。R-04 取消测试靠 chmod
+    // 延迟把拷贝停在 await。
     globalThis.__tunnelExternalGeodataHold = true;
     const realChmodExternal = fsPromises.chmod.bind(fsPromises);
     fsPromises.chmod = async (target, mode) => {
@@ -190,10 +191,10 @@ if (fakeCore) {
   }
 
   // 插件通过 process.argv[1] 的上级目录找 @deepseek-ai/dsh-http-proxy（DSH
-  // 宿主里它由宿主提供）。测试环境没有这个包，在**临时目录**里生成本地替身：
+  // 宿主里它由宿主提供）。测试环境没有这个包，在本次 boot 的 dir 内生成本地替身：
   // 不能把替身放进仓库的 test/fixtures/node_modules —— .gitignore 的
   // `node_modules/` 会把它吞掉，提交后 CI 上找不到。
-  const proxyRoot = mkdtempSync(path.join(os.tmpdir(), 'tunnel-proxy-'));
+  const proxyRoot = mkdtempSync(path.join(workerData.dir, '.proxy-'));
   const stubDir = path.join(proxyRoot, 'node_modules', '@deepseek-ai', 'dsh-http-proxy', 'lib');
   mkdirSync(stubDir, { recursive: true });
   // proxy dispose 的延迟是测试注入点：failFromCoreExit 在 await dispose 处让出
@@ -617,7 +618,7 @@ if (Number(workerData.leftoverProxyDisposeDelayMs) > 0) {
   };
 }
 
-function call(body) {
+function call(body, peerOverride = undefined) {
   return new Promise((resolve) => {
     const payload = Buffer.from(JSON.stringify(body));
     const req = Readable.from([payload]);
@@ -632,7 +633,11 @@ function call(body) {
         resolve(JSON.parse(text));
       },
     };
-    apiHandler(req, res, workerData.connectionApi === 'dsh3' ? { principal: { kind: workerData.connectionPeerKind || 'owner' } } : undefined);  });
+    const peer = peerOverride !== undefined
+      ? peerOverride
+      : (workerData.connectionApi === 'dsh3' ? { principal: { kind: workerData.connectionPeerKind || 'owner' } } : undefined);
+    apiHandler(req, res, peer);
+  });
 }
 
 parentPort.on('message', async (msg) => {
@@ -772,6 +777,17 @@ parentPort.on('message', async (msg) => {
   if (msg.type === 'sleep') {
     await new Promise((r) => setTimeout(r, msg.ms));
     parentPort.postMessage({ id: msg.id, result: { ok: true } });
+    return;
+  }
+  if (msg.type === 'waitReady') {
+    try {
+      // 仅启动屏障使用 owner peer：鉴权拒绝会在 await ready 之前提前返回，不能
+      // 拿普通请求来等初始状态。t.call() 仍按 workerData 配置的鉴权模式执行。
+      const result = await call({ action: 'state' }, { principal: { kind: 'owner' } });
+      parentPort.postMessage({ id: msg.id, result });
+    } catch (error) {
+      parentPort.postMessage({ id: msg.id, error: failure(error) });
+    }
     return;
   }
   try {

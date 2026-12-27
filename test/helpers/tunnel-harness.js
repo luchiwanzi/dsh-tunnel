@@ -23,8 +23,6 @@ export const demoNode = {
   cipher: 'aes-128-gcm', password: 'x',
 };
 
-const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-
 export async function boot({
   nodes = [demoNode],
   autoConnect = false,
@@ -101,6 +99,10 @@ export async function boot({
   missingGeodata = false,
   // 宿主是否提供 tools 服务：present（默认，记录注册调用）或 absent。
   hostTools = 'present',
+  // 初始 loadState 失败（state.phase === 'error'）时是否允许 boot() 正常返回。
+  // 默认不允许：初始化失败必须在 boot() 阶段直接报错；只有专门验证损坏状态
+  // 启动的用例才显式传 true，并在用例里自己断言 phase/lastError。
+  allowBootError = false,
 } = {}) {
   seq += 1;
   const dir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-w' + seq + '-'));
@@ -159,6 +161,15 @@ export async function boot({
   let nextId = 1;
   const pending = new Map();
 
+  const cleanup = async () => {
+    const problems = [];
+    try { await worker.terminate(); }
+    catch (error) { problems.push(`terminate: ${error?.message ?? error}`); }
+    try { await rm(dir, { recursive: true, force: true }); }
+    catch (error) { problems.push(`rm(${path.basename(dir)}): ${error?.message ?? error}`); }
+    if (problems.length > 0) console.warn(`[tunnel-harness] 清理失败：${problems.join('；')}`);
+  };
+
   worker.on('message', (msg) => {
     if (msg.ready) { pending.get(0)?.resolve(msg); return; }
     const waiter = pending.get(msg.id);
@@ -175,13 +186,31 @@ export async function boot({
     for (const waiter of pending.values()) waiter.reject(error);
     pending.clear();
   });
+  worker.on('exit', (code) => {
+    if (pending.size === 0) return;
+    const error = new Error(`worker 已退出（退出码 ${code}），请求未完成`);
+    for (const waiter of pending.values()) waiter.reject(error);
+    pending.clear();
+  });
 
   const ready = new Promise((resolve, reject) => {
-    pending.set(0, { resolve, reject });
-    setTimeout(() => reject(new Error('worker 启动超时')), 20000).unref?.();
+    const settle = (fn) => (value) => {
+      clearTimeout(timer);
+      pending.delete(0);
+      fn(value);
+    };
+    const waiter = { resolve: settle(resolve), reject: settle(reject) };
+    const timer = setTimeout(() => waiter.reject(new Error('worker 启动超时')), 20000);
+    timer.unref?.();
+    pending.set(0, waiter);
   });
-  await ready;
-  await delay(250);  // 让 loadState 落定
+  try {
+    await ready;
+  } catch (error) {
+    // ready 超时或 worker 启动失败时调用方还拿不到 t，不能留下 worker/临时目录。
+    await cleanup();
+    throw error;
+  }
 
   const send = (msg, timeoutMs = 40000) => new Promise((resolve, reject) => {
     const id = nextId++;
@@ -195,6 +224,25 @@ export async function boot({
     });
     worker.postMessage({ id, ...msg });
   });
+
+  // worker 的 ready 只表示 apply() 同步段返回，loadState 仍在进行。专用
+  // waitReady 屏障以 owner 身份走 API handler 的 await ready（避开鉴权拒绝的
+  // 提前返回），等含 loadState 的初始化落定后再返回；固定 sleep 在慢 runner
+  // 上会让测试抢在 loadState 之前改动 state.json。
+  try {
+    const bootState = await send({ type: 'waitReady' });
+    const bootPhase = bootState?.state?.phase;
+    const bootPhaseOk = bootPhase === 'idle' || (allowBootError && bootPhase === 'error');
+    if (bootState?.ok !== true || !bootPhaseOk) {
+      const lastError = bootState?.state?.lastError;
+      const expected = allowBootError ? 'idle 或 error' : 'idle';
+      throw new Error(`初始状态握手失败（期望 state.phase 为 ${expected}，实际为 ${bootPhase ?? '未知'}）${lastError ? `：${lastError}` : `：${JSON.stringify(bootState).slice(0, 200)}`}`);
+    }
+  } catch (error) {
+    // 握手失败时调用方还拿不到 t，不能把 worker 和临时目录留给后续用例。
+    await cleanup();
+    throw error;
+  }
 
   const call = (body, timeoutMs = 40000) => send({ body }, timeoutMs);
   /** 宿主 tools.register 被调用的次数与工具名（回归锁定：必须为 0）。 */
@@ -227,11 +275,7 @@ export async function boot({
   const wait = (ms) => send({ type: 'sleep', ms }, ms + 10000);
   // 每轮测试都会 mkdtemp（带两份 1.1MB 占位数据），不清理会留下几十 MB/轮。
   // terminate 是异步的，等它落定再删目录，避免和 worker 收尾竞争。
-  const kill = () => {
-    worker.terminate()
-      .catch(() => {})
-      .finally(() => { rm(dir, { recursive: true, force: true }).catch(() => {}); });
-  };
+  const kill = () => cleanup();
 
   return { call, callBatch, toolRegistrations, reapply, state, disk, wait, kill, dir, stateFile, egressCalls, setEgressMode, crashCore, armSelectReload, coreStats, runtimeProbe, shutdown };
 }
