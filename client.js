@@ -1314,10 +1314,6 @@ window.__ModuleLoader__.load({
           return;
         }
         const current = snapshot?.directHosts ?? [];
-        if (current.includes(raw)) {
-          setError(t('directDuplicate'));
-          return;
-        }
         // 宿主负责判断什么样的条目才有效，浏览器不会
         // 抢先做猜测。
         //
@@ -1333,17 +1329,24 @@ window.__ModuleLoader__.load({
         // 返回的回复才是事实。如果条目没有被保留，就直说，
         // 而不是报告成功。
         const data = await perform('direct', () =>
-          request('setDirectHosts', { directHosts: [...current, raw] }),
+          request('setDirectHosts', { directHosts: [...current, raw], entry: raw }),
         );
         if (!data) return;
-        const accepted = data.state?.directHosts ?? [];
-        if (accepted.length <= current.length) {
-          // 后端负责规范化（如去掉前导点）和截断；用条目数判断是否真的新增，
-          // 不要拿原始输入做 includes。未新增时再区分重复、已满和格式无效。
-          const normalized = raw.replace(/^\./, '');
-          if (accepted.includes(normalized)) setError(t('directDuplicate'));
-          else if (accepted.length >= 200) setError(t('directLimit'));
-          else setError(t('directInvalid'));
+        const result = data.directResult;
+        if (result?.reason === 'duplicate') {
+          setError(t('directDuplicate'));
+          return;
+        }
+        if (result?.reason === 'invalid') {
+          setError(t('directInvalid'));
+          return;
+        }
+        if (result?.reason === 'limit') {
+          setError(t('directLimit'));
+          return;
+        }
+        if (result?.reason !== 'added') {
+          setError(t('directInvalid'));
           return;
         }
         setDirectDraft('');

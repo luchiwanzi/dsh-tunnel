@@ -1041,12 +1041,16 @@ function sanitizeUserinfo(value) {
   return Object.keys(result).length === 0 ? null : result;
 }
 
+function normalizeDirectEntry(value) {
+  return typeof value === 'string' ? value.trim().replace(/^\./, '') : '';
+}
+
 function sanitizeDirectHosts(value) {
   if (!Array.isArray(value)) return [];
   const out = [];
   const seen = new Set();
   for (const raw of value) {
-    const item = typeof raw === 'string' ? raw.trim().replace(/^\./, '') : '';
+    const item = normalizeDirectEntry(raw);
     if (item === '' || seen.has(item)) continue;
     if (!isDirectEntry(item)) continue;
     seen.add(item);
@@ -1237,18 +1241,31 @@ async function runQueuedState(task, instanceEpoch, staleMessage) {
  */
 async function applyDirectHostsChange(message, instanceEpoch) {
   if (runtime.connected) throw new Error('请先断开连接，再修改直连名单');
+  let directResult;
   await enqueue(async () => {
     // 实例代号与 disposed 已由 enqueue 的执行前守卫校验。
     // 入队前的检查可能已经过期：排队期间 connect 可能连上了。
     if (runtime.connected) throw new Error('请先断开连接，再修改直连名单');
     const previous = Array.isArray(state.directHosts) ? state.directHosts : [];
     const next = sanitizeDirectHosts(message.directHosts);
+    if (typeof message.entry === 'string') {
+      // 添加操作的结果只能由宿主判定：前端看到的旧名单可能含非法/重复条目，
+      // “清洗后长度是否变大”无法区分成功、重复、格式无效和已满。
+      const before = sanitizeDirectHosts(previous);
+      const entry = normalizeDirectEntry(message.entry);
+      let reason;
+      if (entry !== '' && before.includes(entry)) reason = 'duplicate';
+      else if (!isDirectEntry(entry)) reason = 'invalid';
+      else if (before.length >= 200) reason = 'limit';
+      else reason = 'added';
+      directResult = { ok: reason === 'added', reason };
+    }
     if (next.join('\n') !== previous.join('\n')) {
       state.directHosts = next;
       await saveState({ epoch: instanceEpoch });
     }
   }, instanceEpoch);
-  return { state: publicState() };
+  return directResult === undefined ? { state: publicState() } : { state: publicState(), directResult };
 }
 
 /**

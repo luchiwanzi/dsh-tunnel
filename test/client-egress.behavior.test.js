@@ -726,3 +726,64 @@ test('重试成功后 loadingError 必须清空，不能残留在组件状态（
     );
   } finally { harness.restore(); }
 });
+
+test('直连名单添加以宿主 directResult 为准：脏名单下新增成功必须清草稿并提示成功', async () => {
+  const initial = baseState({ directHosts: ['bad host', 'a.com'] });
+  const harness = mountSettings(null, 'zh', (body) => {
+    if (body.action === 'state') return { ok: true, json: async () => ({ ok: true, state: initial }) };
+    if (body.action === 'setDirectHosts') {
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          state: baseState({ directHosts: ['a.com', 'b.com'] }),
+          directResult: { ok: true, reason: 'added' },
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ ok: true, state: initial }) };
+  });
+  try {
+    await harness.view.flush();
+    let input = find(harness.view.tree, (node) => node.type === 'input' && node.props?.['aria-label'] === '直连域名');
+    input.props.onChange({ target: { value: 'b.com' } });
+    await harness.view.flush();
+    findByText(harness.view.tree, '添加').props.onClick();
+    await harness.view.flush(100);
+    const request = harness.requests.find((item) => item.action === 'setDirectHosts');
+    assert.equal(request?.entry, 'b.com', '添加请求必须把本次原始输入交给宿主判定');
+    assert.match(textOf(harness.view.tree), /直连名单已更新/);
+    assert.doesNotMatch(textOf(harness.view.tree), /已在列表中|只接受|既不是域名/);
+    input = find(harness.view.tree, (node) => node.type === 'input' && node.props?.['aria-label'] === '直连域名');
+    assert.equal(input.props.value, '', '成功后必须清空输入草稿');
+  } finally { harness.restore(); }
+});
+
+test('直连名单失败提示按宿主 reason 映射：满员时非法输入提示格式无效', async () => {
+  const full = Array.from({ length: 200 }, (_, i) => `h${i}.example`);
+  for (const [reason, expected, absent] of [
+    ['invalid', /既不是域名也不是 IP 地址/, /直连名单已满/],
+    ['limit', /直连名单已满/, /既不是域名也不是 IP 地址/],
+    ['duplicate', /已在列表中/, /直连名单已满|既不是域名/],
+  ]) {
+    const initial = baseState({ directHosts: full });
+    const harness = mountSettings(null, 'zh', (body) => {
+      if (body.action === 'state') return { ok: true, json: async () => ({ ok: true, state: initial }) };
+      if (body.action === 'setDirectHosts') {
+        return { ok: true, json: async () => ({ ok: true, state: initial, directResult: { ok: false, reason } }) };
+      }
+      return { ok: true, json: async () => ({ ok: true, state: initial }) };
+    });
+    try {
+      await harness.view.flush();
+      const input = find(harness.view.tree, (node) => node.type === 'input' && node.props?.['aria-label'] === '直连域名');
+      input.props.onChange({ target: { value: reason === 'invalid' ? 'bad host' : reason === 'duplicate' ? 'h0.example' : 'new.example' } });
+      await harness.view.flush();
+      findByText(harness.view.tree, '添加').props.onClick();
+      await harness.view.flush(100);
+      const text = textOf(harness.view.tree);
+      assert.match(text, expected, `${reason} 必须映射到正确的提示`);
+      assert.doesNotMatch(text, absent, `${reason} 不能显示其它原因`);
+    } finally { harness.restore(); }
+  }
+});
