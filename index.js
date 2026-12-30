@@ -47,6 +47,7 @@ import {
 const API_PATH = '/dsh-tunnel/api';
 const STATE_PATH = path.join(DATA_DIR, 'state.json');
 const MAX_SUBSCRIPTION_BYTES = 6 * 1024 * 1024;
+const MAX_DIRECT_HOSTS = 200;
 /**
  * 订阅响应体最长可以等待多久才到达。
  *
@@ -599,7 +600,7 @@ async function loadState(expectedEpoch = stateEpoch) {
   state.allowInsecure = parsed.allowInsecure === true;
   state.ipv6 = parsed.ipv6 === true;
   state.directHosts = Array.isArray(parsed.directHosts)
-    ? parsed.directHosts.filter((item) => typeof item === 'string' && item.trim() !== '').slice(0, 200)
+    ? parsed.directHosts.filter((item) => typeof item === 'string' && item.trim() !== '').slice(0, MAX_DIRECT_HOSTS)
     : [];
   // 只有明确的 true 才算「开启」：旧版本没有这个字段，缺省即关闭，
   // 升级上来的用户不会因为我们读错一个 undefined 就在启动时被连上代理。
@@ -1055,7 +1056,7 @@ function sanitizeDirectHosts(value) {
     if (!isDirectEntry(item)) continue;
     seen.add(item);
     out.push(item);
-    if (out.length >= 200) break;
+    if (out.length >= MAX_DIRECT_HOSTS) break;
   }
   return out;
 }
@@ -1256,7 +1257,12 @@ async function applyDirectHostsChange(message, instanceEpoch) {
       let reason;
       if (entry !== '' && before.includes(entry)) reason = 'duplicate';
       else if (!isDirectEntry(entry)) reason = 'invalid';
-      else if (before.length >= 200) reason = 'limit';
+      else if (before.length >= MAX_DIRECT_HOSTS) reason = 'limit';
+      // 只有实际要写入的清洗后名单确实包含该条目，才返回 added；异常客户端
+      // 或陈旧快照可能让 entry 与 directHosts 不同源，不能只看旧名单长度。
+      // 清洗后的名单仍不含它（例如候选数组被截断或 entry 不在 directHosts 中）
+      // 按已满/格式无效处理；重复与否已由上面基于旧有效名单判断。
+      else if (!next.includes(entry)) reason = 'invalid';
       else reason = 'added';
       directResult = { ok: reason === 'added', reason };
     }

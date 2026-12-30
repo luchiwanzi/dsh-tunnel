@@ -86,3 +86,15 @@ test('不带 entry 的旧客户端请求保持原响应结构', async () => {
     assert.deepEqual(res.state.directHosts, ['a.com']);
   } finally { t.kill(); }
 });
+
+test('directResult 的 added 必须与实际要落盘的名单一致', async () => {
+  const t = await boot({ nodes: [demoNode], mutateState: (seed) => { seed.directHosts = ['a.com']; } });
+  try {
+    // 异常客户端：entry 声称要添加 b.com，但提交的完整名单里并没有它。
+    const res = await t.call({ action: 'setDirectHosts', directHosts: ['a.com'], entry: 'b.com' });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.directResult, { ok: false, reason: 'invalid' }, '未进入最终名单不能返回 added');
+    assert.deepEqual(res.state.directHosts, ['a.com']);
+    assert.deepEqual((await t.disk()).directHosts, ['a.com']);
+  } finally { t.kill(); }
+});

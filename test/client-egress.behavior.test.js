@@ -784,6 +784,38 @@ test('直连名单失败提示按宿主 reason 映射：满员时非法输入提
       const text = textOf(harness.view.tree);
       assert.match(text, expected, `${reason} 必须映射到正确的提示`);
       assert.doesNotMatch(text, absent, `${reason} 不能显示其它原因`);
+      if (reason === 'limit') assert.doesNotMatch(text, /200/, '上限文案不能硬编码条数，避免与后端常量漂移');
+    } finally { harness.restore(); }
+  }
+});
+
+test('旧后端不返回 directResult 时按最终名单兜底，正常添加/重复/非法不误报', async () => {
+  const cases = [
+    { current: ['a.com'], input: 'b.com', next: ['a.com', 'b.com'], expected: /直连名单已更新/, draft: '' },
+    { current: ['bad host', 'a.com'], input: 'b.com', next: ['a.com', 'b.com'], expected: /直连名单已更新/, draft: '' },
+    { current: ['a.com'], input: '.a.com', next: ['a.com'], expected: /已在列表中/, draft: '.a.com' },
+    { current: ['a.com'], input: 'bad host', next: ['a.com'], expected: /既不是域名也不是 IP 地址/, draft: 'bad host' },
+  ];
+  for (const c of cases) {
+    const initial = baseState({ directHosts: c.current });
+    const harness = mountSettings(null, 'zh', (body) => {
+      if (body.action === 'state') return { ok: true, json: async () => ({ ok: true, state: initial }) };
+      if (body.action === 'setDirectHosts') {
+        // 旧后端：忽略 entry，不返回 directResult，只回最终 state。
+        return { ok: true, json: async () => ({ ok: true, state: baseState({ directHosts: c.next }) }) };
+      }
+      return { ok: true, json: async () => ({ ok: true, state: initial }) };
+    });
+    try {
+      await harness.view.flush();
+      let input = find(harness.view.tree, (node) => node.type === 'input' && node.props?.['aria-label'] === '直连域名');
+      input.props.onChange({ target: { value: c.input } });
+      await harness.view.flush();
+      findByText(harness.view.tree, '添加').props.onClick();
+      await harness.view.flush(100);
+      assert.match(textOf(harness.view.tree), c.expected, `旧后端兜底失败：${JSON.stringify(c)}`);
+      input = find(harness.view.tree, (node) => node.type === 'input' && node.props?.['aria-label'] === '直连域名');
+      assert.equal(input.props.value, c.draft, `草稿处理不符：${JSON.stringify(c)}`);
     } finally { harness.restore(); }
   }
 });
