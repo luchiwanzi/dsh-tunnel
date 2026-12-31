@@ -81,6 +81,8 @@ export async function boot({
   stateChmodDelayMs = 0,
   // 按 chmod 序号（0 起）分别延迟 state.json 的 chmod。
   stateChmodDelays = null,
+  // 让损坏 state.json 的备份 copyFile 失败（用于覆盖「备份原文件失败」分支）。
+  stateCopyFail = false,
   // 入口预置一个可控延迟的遗留 proxyDispose，用于覆盖 teardown 后复查（C7）。
   leftoverProxyDisposeDelayMs = 0,
   // 模拟宿主在代理 install 返回后立即（第二微任务）卸载：覆盖 R-05 窄窗口。
@@ -146,6 +148,7 @@ export async function boot({
       stateRenameFailures,
       stateChmodDelayMs,
       stateChmodDelays,
+      stateCopyFail,
       leftoverProxyDisposeDelayMs,
       shutdownOnProxyInstall,
       selectFail,
