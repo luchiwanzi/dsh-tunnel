@@ -580,8 +580,12 @@ async function loadState(expectedEpoch = stateEpoch) {
     const backupPath = `${STATE_PATH}.broken-${Date.now()}`;
     try {
       await copyFile(STATE_PATH, backupPath);
-    } catch {
-      throw new Error('state.json 不是有效的 JSON，且备份原文件失败；请先手动保留原文件再修复');
+    } catch (error) {
+      // 保留底层 fs 错误（EACCES/EPERM/ENOSPC/EROFS…）：错误消息本身不内嵌原因，
+      // 上层统一用 errorMessage() 展示，那里会拼接 error.cause.message，避免重复。
+      // copyFile 可能在已创建目标文件后才失败（如 ENOSPC），不能留下半截备份。
+      await rm(backupPath, { force: true }).catch(() => {});
+      throw new Error('state.json 不是有效的 JSON，且备份原文件失败；请先手动保留原文件再修复', { cause: error });
     }
     throw new Error(`state.json 不是有效的 JSON（原文件已备份为 ${path.basename(backupPath)}）`);
   }

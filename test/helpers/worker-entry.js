@@ -162,6 +162,22 @@ if (Number(workerData.stateChmodDelayMs) > 0 || stateChmodDelays !== null) {
     return realChmod(target, mode);
   };
 }
+// 测试注入点：让 state.json 损坏时的备份 copyFile 失败。用注入而不是 chmod
+// 只读权限，是因为测试要在 Windows CI 和 root 下都稳定复现（root 不受权限位约束）。
+// 仅在目标路径是 .broken-* 备份文件时生效，不影响迁移等其它 copyFile 调用。
+// 模拟真实 ENOSPC：目标文件已写出半截才失败，用来验证失败分支会清掉残留备份。
+if (workerData.stateCopyFail === true) {
+  const realCopyFile = fsPromises.copyFile.bind(fsPromises);
+  fsPromises.copyFile = async (from, to, mode) => {
+    if (String(to).includes('.broken-')) {
+      await realCopyFile(from, to, mode);
+      const error = new Error(`ENOSPC: injected partial copy failure on ${path.basename(String(to))}`);
+      error.code = 'ENOSPC';
+      throw error;
+    }
+    return realCopyFile(from, to, mode);
+  };
+}
 
 if (fakeCore) {
   // 规则数据库：`DSH_TUNNEL_GEODATA_DIR` 是「运维自备」目录，只校验尺寸、
