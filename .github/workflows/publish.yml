@@ -16,8 +16,9 @@ on:
         type: boolean
         default: true
 
-# 同一时间只允许一个 Publish 运行；新提交排队等待旧运行结束，不会并行发布导致
-# npm latest 回退，也不取消已经在进行的发布（避免留下半发布的 Release）。
+# 同一时间只允许一个 Publish 运行；GitHub concurrency 每组最多保留 1 个 running + 1 个 pending，
+# 更新的提交会替换尚未开始的等待项（最新提交始终会执行），已在进行的发布不会被取消，
+# 避免并行发布导致 npm latest 回退或留下半发布的 Release。
 concurrency:
   group: publish-main
   cancel-in-progress: false
@@ -26,7 +27,7 @@ jobs:
   publish:
     name: Publish to npm if version changed
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     if: github.repository_owner == 'luchiwanzi'
     permissions:
       contents: write
@@ -42,10 +43,16 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           ERR_LOG=$(mktemp)
           trap 'rm -f "$ERR_LOG"' EXIT
-          for ATTEMPT in $(seq 1 150); do
+          SUCCESS_COUNT=0
+          EMPTY_COUNT=0
+          LAST_STATE=""
+          LAST_GH_FAILED=0
+          LAST_ERROR=""
+          for ATTEMPT in $(seq 1 200); do
             : > "$ERR_LOG"
             if STATE=$(gh run list --workflow=ci.yml --commit "$GITHUB_SHA" --event push --limit 1 \
               --json status,conclusion \
@@ -57,10 +64,14 @@ jobs:
               STATE=""
             fi
             if [ "$GH_FAILED" -ne 0 ]; then
-              echo "第 $ATTEMPT/150 次：查询 CI 失败：exit $GH_FAILED $(head -c 300 "$ERR_LOG" | tr '\n' ' ')"
+              LAST_GH_FAILED=$GH_FAILED
+              LAST_ERROR=$(head -c 300 "$ERR_LOG" | tr '\n' ' ')
+              echo "第 $ATTEMPT/200 次：查询 CI 失败：exit $GH_FAILED $LAST_ERROR"
               sleep 10
               continue
             fi
+            SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
+            LAST_STATE="$STATE"
             case "$STATE" in
               "completed success")
                 echo "本提交 $GITHUB_SHA 的 CI 已全部通过"
@@ -71,15 +82,25 @@ jobs:
                 exit 1
                 ;;
               "")
-                echo "第 $ATTEMPT/150 次：尚未找到本提交的 CI 运行，等待..."
+                EMPTY_COUNT=$((EMPTY_COUNT + 1))
+                if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$EMPTY_COUNT" -ge 3 ]; then
+                  echo "未找到本提交 $GITHUB_SHA 的 push CI 记录（连续 $EMPTY_COUNT 次）；该 ref 可能没有 push CI，补发历史版本请设 wait_for_ci=false"
+                  exit 1
+                fi
+                echo "第 $ATTEMPT/200 次：尚未找到本提交的 CI 运行，等待..."
                 ;;
               *)
-                echo "第 $ATTEMPT/150 次：CI 状态 $STATE"
+                EMPTY_COUNT=0
+                echo "第 $ATTEMPT/200 次：CI 状态 $STATE"
                 ;;
             esac
             sleep 10
           done
-          echo "等待本提交 CI 超时"
+          if [ "$SUCCESS_COUNT" -eq 0 ]; then
+            echo "连续查询 CI 失败（最后一次 exit $LAST_GH_FAILED：$LAST_ERROR）"
+          else
+            echo "等待本提交 CI 超时，最后状态：$LAST_STATE"
+          fi
           exit 1
 
       - uses: pnpm/action-setup@v4
