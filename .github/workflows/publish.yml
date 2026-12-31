@@ -76,10 +76,8 @@ jobs:
           # 例如上一次发布后验证失败把 Release 步骤跳过了，避免必须人工重跑。
           FORCE="${{ github.event.inputs.force_release }}"
           if [ "$LOCAL" = "$PUBLISHED" ]; then
-            {
-              echo "skip=true"
-              echo "版本已在 npm 上，本次不重复发布"
-            } >> "$GITHUB_OUTPUT"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "版本已在 npm 上，本次不重复发布"
             if [ "$FORCE" = "true" ]; then
               {
                 echo "release_only=true"
