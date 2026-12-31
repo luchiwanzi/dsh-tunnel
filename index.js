@@ -607,6 +607,12 @@ async function loadState(expectedEpoch = stateEpoch) {
   state.selected = typeof parsed.selected === 'string' ? parsed.selected : '';
   state.allowInsecure = parsed.allowInsecure === true;
   state.ipv6 = parsed.ipv6 === true;
+  // 升级兼容：旧版本关闭开关时追加的「已隐藏」警告，在开关已重新开启的
+  // 状态里已经不成立（节点实际可见）。读入时直接摘掉，界面不会显示误导提示；
+  // 只按前缀过滤，订阅自带/连接产生的其它警告原样保留。
+  if (state.allowInsecure === true) {
+    state.warnings = state.warnings.filter((item) => !item.startsWith('已隐藏 '));
+  }
   state.directHosts = Array.isArray(parsed.directHosts)
     ? parsed.directHosts.filter((item) => typeof item === 'string' && item.trim() !== '').slice(0, MAX_DIRECT_HOSTS)
     : [];
