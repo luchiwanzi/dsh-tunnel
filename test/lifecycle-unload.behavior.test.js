@@ -221,7 +221,10 @@ test('卸载落在 in-flight setIpv6 写盘：盘面保持旧值并返回取消�
   const t = await boot({ nodes: [demoNode], stateWriteDelayMs: 1_200 });
   try {
     const pending = t.call({ action: 'setIpv6', ipv6: true }, 6_000);
-    await waitUntil(async () => (await t.state()).subscription.ipv6 === true, 'in-flight setIpv6 先改内存');
+    // 候选状态在写盘成功前不发布到公共 state；等测试注入的写盘开始探针，
+    // 而不是等内存里的 ipv6 变化（那会变成“写成功后”才返回）。
+    await waitUntil(async () => (await t.runtimeProbe()).stateWrites >= 1, 'in-flight setIpv6 进入写盘');
+    assert.equal((await t.state()).subscription.ipv6, false, '写盘成功前不能把候选 ipv6 发布到内存');
     const shutdown = await t.shutdown(2_500);
     assert.equal(shutdown.ok, true);
     const res = await pending;

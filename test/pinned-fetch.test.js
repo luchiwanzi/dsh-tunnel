@@ -216,6 +216,24 @@ test('pinnedFetchAny does not fall back when a response was received', async () 
   }
 });
 
+test('pinnedFetchAny does not dial when the caller signal is already aborted', async () => {
+  let attempts = 0;
+  const reason = new Error('cancelled before dial');
+  const controller = new AbortController();
+  controller.abort(reason);
+  const connectors = {
+    net: () => { attempts += 1; throw new Error('must not dial'); },
+    tls: () => { attempts += 1; throw new Error('must not dial'); },
+  };
+  const error = await pinnedFetchAny(
+    new URL('https://x.example/'),
+    [{ address: '1.1.1.1', family: 4 }],
+    { connectors, signal: controller.signal },
+  ).catch((caught) => caught);
+  assert.equal(attempts, 0, 'an already aborted caller must not initiate a dial');
+  assert.equal(error, reason, 'the caller cancellation reason must be preserved');
+});
+
 test('https pinning keeps SNI and certificate validation on the original hostname', async () => {
   // 连接器接缝让我们不用真的搭起证书颁发机构，
   // 就能断言 TLS 会被要求校验什么。

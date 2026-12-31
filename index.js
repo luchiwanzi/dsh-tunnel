@@ -47,6 +47,7 @@ import {
 const API_PATH = '/dsh-tunnel/api';
 const STATE_PATH = path.join(DATA_DIR, 'state.json');
 const MAX_SUBSCRIPTION_BYTES = 6 * 1024 * 1024;
+const MAX_DIRECT_HOSTS = 200;
 /**
  * 订阅响应体最长可以等待多久才到达。
  *
@@ -577,7 +578,15 @@ async function loadState(expectedEpoch = stateEpoch) {
     // 真正的损坏也要留下可恢复证据：先备份原文件，再让上层报错。用户按提示
     // 「重新导入订阅」自救时，至少还能从备份里找回 ipv6/directHosts 等设置。
     const backupPath = `${STATE_PATH}.broken-${Date.now()}`;
-    await copyFile(STATE_PATH, backupPath).catch(() => {});
+    try {
+      await copyFile(STATE_PATH, backupPath);
+    } catch (error) {
+      // 保留底层 fs 错误（EACCES/EPERM/ENOSPC/EROFS…）：错误消息本身不内嵌原因，
+      // 上层统一用 errorMessage() 展示，那里会拼接 error.cause.message，避免重复。
+      // copyFile 可能在已创建目标文件后才失败（如 ENOSPC），不能留下半截备份。
+      await rm(backupPath, { force: true }).catch(() => {});
+      throw new Error('state.json 不是有效的 JSON，且备份原文件失败；请先手动保留原文件再修复', { cause: error });
+    }
     throw new Error(`state.json 不是有效的 JSON（原文件已备份为 ${path.basename(backupPath)}）`);
   }
   if (parsed === null || typeof parsed !== 'object') {
@@ -599,7 +608,7 @@ async function loadState(expectedEpoch = stateEpoch) {
   state.allowInsecure = parsed.allowInsecure === true;
   state.ipv6 = parsed.ipv6 === true;
   state.directHosts = Array.isArray(parsed.directHosts)
-    ? parsed.directHosts.filter((item) => typeof item === 'string' && item.trim() !== '').slice(0, 200)
+    ? parsed.directHosts.filter((item) => typeof item === 'string' && item.trim() !== '').slice(0, MAX_DIRECT_HOSTS)
     : [];
   // 只有明确的 true 才算「开启」：旧版本没有这个字段，缺省即关闭，
   // 升级上来的用户不会因为我们读错一个 undefined 就在启动时被连上代理。
@@ -677,8 +686,9 @@ function serializeState(overrides, snapshot = state) {
  *
  * @param {{replace?: boolean, epoch?: number, nextState?: object}} [options]
  *   replace：本次写的是完整状态（导入订阅、删除订阅），不要求先成功读过磁盘。
- *   nextState：候选完整状态（仅 replace 使用）。写盘成功且实例代号仍有效时，
- *   在同一个 saveChain 任务里原子替换公共 state；失败或重载时公共 state 不变。
+ *   nextState：候选完整状态（普通写入与 replace 均可用；普通写入仍受 stateLoaded
+ *   守卫约束）。写盘成功且实例代号仍有效时，在同一个 saveChain 任务里原子替换
+ *   公共 state；失败或重载时公共 state 不变。
  * @returns {Promise<void>}
  */
 function saveState(options = {}) {
@@ -686,9 +696,6 @@ function saveState(options = {}) {
   const nextState = options.nextState;
   if (nextState !== undefined && (nextState === null || typeof nextState !== 'object')) {
     throw new Error('state 候选状态无效');
-  }
-  if (nextState !== undefined && !replace) {
-    throw new Error('state 候选状态只能用于完整写入');
   }
   // 写盘任务必须带上调用方入队时捕获的实例代号：执行时才读 stateEpoch 会让
   // 旧队列任务冒用新实例身份通过守卫（PR15-01/06）。
@@ -1041,17 +1048,21 @@ function sanitizeUserinfo(value) {
   return Object.keys(result).length === 0 ? null : result;
 }
 
+function normalizeDirectEntry(value) {
+  return typeof value === 'string' ? value.trim().replace(/^\./, '') : '';
+}
+
 function sanitizeDirectHosts(value) {
   if (!Array.isArray(value)) return [];
   const out = [];
   const seen = new Set();
   for (const raw of value) {
-    const item = typeof raw === 'string' ? raw.trim().replace(/^\./, '') : '';
+    const item = normalizeDirectEntry(raw);
     if (item === '' || seen.has(item)) continue;
     if (!isDirectEntry(item)) continue;
     seen.add(item);
     out.push(item);
-    if (out.length >= 200) break;
+    if (out.length >= MAX_DIRECT_HOSTS) break;
   }
   return out;
 }
@@ -1237,18 +1248,36 @@ async function runQueuedState(task, instanceEpoch, staleMessage) {
  */
 async function applyDirectHostsChange(message, instanceEpoch) {
   if (runtime.connected) throw new Error('请先断开连接，再修改直连名单');
+  let directResult;
   await enqueue(async () => {
     // 实例代号与 disposed 已由 enqueue 的执行前守卫校验。
     // 入队前的检查可能已经过期：排队期间 connect 可能连上了。
     if (runtime.connected) throw new Error('请先断开连接，再修改直连名单');
     const previous = Array.isArray(state.directHosts) ? state.directHosts : [];
     const next = sanitizeDirectHosts(message.directHosts);
+    if (typeof message.entry === 'string') {
+      // 添加操作的结果只能由宿主判定：前端看到的旧名单可能含非法/重复条目，
+      // “清洗后长度是否变大”无法区分成功、重复、格式无效和已满。
+      const before = sanitizeDirectHosts(previous);
+      const entry = normalizeDirectEntry(message.entry);
+      let reason;
+      if (entry !== '' && before.includes(entry)) reason = 'duplicate';
+      else if (!isDirectEntry(entry)) reason = 'invalid';
+      else if (before.length >= MAX_DIRECT_HOSTS) reason = 'limit';
+      // 只有实际要写入的清洗后名单确实包含该条目，才返回 added；异常客户端
+      // 或陈旧快照可能让 entry 与 directHosts 不同源，不能只看旧名单长度。
+      // 清洗后的名单仍不含它（例如候选数组被截断或 entry 不在 directHosts 中）
+      // 按已满/格式无效处理；重复与否已由上面基于旧有效名单判断。
+      else if (!next.includes(entry)) reason = 'invalid';
+      else reason = 'added';
+      directResult = { ok: reason === 'added', reason };
+    }
     if (next.join('\n') !== previous.join('\n')) {
-      state.directHosts = next;
-      await saveState({ epoch: instanceEpoch });
+      const nextState = { ...state, directHosts: next };
+      await saveState({ epoch: instanceEpoch, nextState });
     }
   }, instanceEpoch);
-  return { state: publicState() };
+  return directResult === undefined ? { state: publicState() } : { state: publicState(), directResult };
 }
 
 /**
@@ -1262,17 +1291,23 @@ async function applyAllowInsecureChange(message, instanceEpoch) {
     if (runtime.connected) throw new Error('请先断开连接，再修改「允许不安全节点」');
     const next = message.allowInsecure === true;
     if (next !== state.allowInsecure) {
-      state.allowInsecure = next;
+      const nextState = { ...state };
+      nextState.allowInsecure = next;
       // 不删节点：只提示隐藏了几个，重新打开即可恢复。
-      const hidden = countHiddenNodes();
+      const hidden = nextState.nodes.filter((node) => node.insecure === true).length;
+      const withoutHiddenWarning = Array.isArray(nextState.warnings)
+        ? nextState.warnings.filter((item) => typeof item !== 'string' || !item.startsWith('已隐藏 '))
+        : [];
       if (next === false && hidden > 0) {
-        state.warnings = [`已隐藏 ${hidden} 个关闭证书校验的节点（重新开启即可恢复）`, ...state.warnings].slice(0, 8);
+        nextState.warnings = [`已隐藏 ${hidden} 个关闭证书校验的节点（重新开启即可恢复）`, ...withoutHiddenWarning].slice(0, 8);
+      } else if (next === true) {
+        nextState.warnings = withoutHiddenWarning;
       }
       // 关掉开关后，原先选中的节点可能正好被隐藏：建配置只用 activeNodes()，
       // 若不在这里回退，连接时会把内核不认识的名字 PUT 给代理组而失败。
-      const usable = activeNodes();
-      if (!usable.some((node) => node.name === state.selected)) state.selected = usable[0]?.name ?? '';
-      await saveState({ epoch: instanceEpoch });
+      const usable = next === true ? nextState.nodes : nextState.nodes.filter((node) => node.insecure !== true);
+      if (!usable.some((node) => node.name === nextState.selected)) nextState.selected = usable[0]?.name ?? '';
+      await saveState({ epoch: instanceEpoch, nextState });
     }
   }, instanceEpoch);
   return { state: publicState() };
@@ -1289,8 +1324,8 @@ async function applyIpv6Change(message, instanceEpoch) {
     if (runtime.connected) throw new Error('请先断开连接，再修改 IPv6 设置');
     const next = message.ipv6 === true;
     if (next !== state.ipv6) {
-      state.ipv6 = next;
-      await saveState({ epoch: instanceEpoch });
+      const nextState = { ...state, ipv6: next };
+      await saveState({ epoch: instanceEpoch, nextState });
     }
   }, instanceEpoch);
   return { state: publicState() };

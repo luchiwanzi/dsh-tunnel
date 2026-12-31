@@ -120,6 +120,7 @@ window.__ModuleLoader__.load({
       directRemove: 'Remove',
       directInvalid: 'That is neither a hostname nor an IP address.',
       directDuplicate: 'Already in the list.',
+      directLimit: 'The direct list is full.',
       directSaved: 'Direct list updated.',
       directNeedsDisconnect: 'Disconnect before changing the direct list.',
       directNote: 'Changes apply on the next connection.',
@@ -242,6 +243,7 @@ window.__ModuleLoader__.load({
       directRemove: '删除',
       directInvalid: '既不是域名也不是 IP 地址。',
       directDuplicate: '已在列表中。',
+      directLimit: '直连名单已满。',
       directSaved: '直连名单已更新。',
       directNeedsDisconnect: '请先断开连接，再修改直连名单。',
       directNote: '下次连接时生效。',
@@ -1312,10 +1314,6 @@ window.__ModuleLoader__.load({
           return;
         }
         const current = snapshot?.directHosts ?? [];
-        if (current.includes(raw)) {
-          setError(t('directDuplicate'));
-          return;
-        }
         // 宿主负责判断什么样的条目才有效，浏览器不会
         // 抢先做猜测。
         //
@@ -1331,12 +1329,44 @@ window.__ModuleLoader__.load({
         // 返回的回复才是事实。如果条目没有被保留，就直说，
         // 而不是报告成功。
         const data = await perform('direct', () =>
-          request('setDirectHosts', { directHosts: [...current, raw] }),
+          request('setDirectHosts', { directHosts: [...current, raw], entry: raw }),
         );
         if (!data) return;
-        const accepted = data.state?.directHosts ?? [];
-        if (!accepted.includes(raw)) {
+        const result = data.directResult;
+        if (result !== undefined) {
+          if (result?.reason === 'duplicate') {
+            setError(t('directDuplicate'));
+            return;
+          }
+          if (result?.reason === 'invalid') {
+            setError(t('directInvalid'));
+            return;
+          }
+          if (result?.reason === 'limit') {
+            setError(t('directLimit'));
+            return;
+          }
+          if (result?.reason !== 'added') {
+            setError(t('directInvalid'));
+            return;
+          }
+          setDirectDraft('');
+          showNotice(t('directSaved'));
+          return;
+        }
+        // 旧后端不返回 directResult：按返回的最终名单兜底，让正常添加、重复与
+        // 前导点归一化保持正确；旧后端无法区分“已满”和“格式无效”。
+        const accepted = Array.isArray(data.state?.directHosts) ? data.state.directHosts : [];
+        const normalized = raw.replace(/^\./, '');
+        if (!accepted.includes(normalized)) {
           setError(t('directInvalid'));
+          return;
+        }
+        const alreadyListed = current.some(
+          (item) => typeof item === 'string' && item.trim().replace(/^\./, '') === normalized,
+        );
+        if (alreadyListed) {
+          setError(t('directDuplicate'));
           return;
         }
         setDirectDraft('');

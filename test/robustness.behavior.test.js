@@ -1,7 +1,7 @@
 // #16 后端健壮性行为测试：分流回退可见性（A2）、写盘失败回滚（A3/A4）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { boot, demoNode } from './helpers/tunnel-harness.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -86,6 +86,66 @@ test('clear 写盘失败时内存必须回滚（A3）', async () => {
   } finally { t.kill(); }
 });
 
+test('setIpv6 写盘失败时内存必须回滚，后续写盘不能带入失败值', async () => {
+  const t = await boot({ nodes: [demoNode] });
+  try {
+    await makeStateUnwritable(t);
+    const failed = await t.call({ action: 'setIpv6', ipv6: true });
+    assert.equal(failed.ok, false);
+    assert.equal((await t.state()).subscription.ipv6, false, '写盘失败的 ipv6 不能留在内存');
+    await restoreStateWritable(t);
+    const saved = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(saved.ok, true);
+    assert.equal((await t.disk()).ipv6, false, '后续无关写入不能把失败的 ipv6 写入磁盘');
+  } finally { t.kill(); }
+});
+
+test('setDirectHosts 写盘失败时内存必须回滚，后续写盘不能带入失败值', async () => {
+  const t = await boot({ nodes: [demoNode] });
+  try {
+    await makeStateUnwritable(t);
+    const failed = await t.call({ action: 'setDirectHosts', directHosts: ['example.com'] });
+    assert.equal(failed.ok, false);
+    assert.deepEqual((await t.state()).directHosts, [], '写盘失败的直连名单不能留在内存');
+    await restoreStateWritable(t);
+    const saved = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(saved.ok, true);
+    assert.deepEqual((await t.disk()).directHosts, [], '后续无关写入不能把失败的直连名单写入磁盘');
+  } finally { t.kill(); }
+});
+
+const unsafeNode = { ...demoNode, name: 'unsafe', insecure: true };
+
+test('setAllowInsecure 写盘失败时内存必须回滚，后续写盘不能带入失败值', async () => {
+  const t = await boot({ nodes: [demoNode, unsafeNode] });
+  try {
+    await makeStateUnwritable(t);
+    const failed = await t.call({ action: 'setAllowInsecure', allowInsecure: true });
+    assert.equal(failed.ok, false);
+    const memory = await t.state();
+    assert.equal(memory.subscription.allowInsecure, false, '写盘失败的允许不安全节点不能留在内存');
+    assert.equal(memory.nodes.find((node) => node.name === 'unsafe').hidden, true, '隐藏状态不能一起被改掉');
+    await restoreStateWritable(t);
+    const saved = await t.call({ action: 'setAutoConnect', autoConnect: true });
+    assert.equal(saved.ok, true);
+    assert.equal((await t.disk()).allowInsecure, false, '后续无关写入不能把失败的 allowInsecure 写入磁盘');
+  } finally { t.kill(); }
+});
+
+test('重新开启允许不安全节点后必须清除“已隐藏”警告', async () => {
+  const t = await boot({ nodes: [demoNode, unsafeNode] });
+  try {
+    let res = await t.call({ action: 'setAllowInsecure', allowInsecure: true });
+    assert.equal(res.ok, true);
+    res = await t.call({ action: 'setAllowInsecure', allowInsecure: false });
+    assert.equal(res.ok, true);
+    assert.ok(res.state.subscription.warnings.some((item) => item.startsWith('已隐藏 1 个')), '关闭时应提示隐藏节点');
+    res = await t.call({ action: 'setAllowInsecure', allowInsecure: true });
+    assert.equal(res.ok, true);
+    assert.equal(res.state.subscription.warnings.some((item) => item.startsWith('已隐藏 ')), false, '重新开启后旧警告应消失');
+  } finally { t.kill(); }
+});
+
 test('提示文案写盘失败不能中止连接（A4）', async () => {
   const t = await boot({ fakeCore: true, missingGeodata: true, egress: 'ok' });
   try {
@@ -133,6 +193,55 @@ test('读盘失败的真实原因不能被连接错误覆盖（Q5）', async () 
 });
 
 const BROKEN_STATE = '{ this is not json';
+
+test('初始 state.json 损坏：boot() 默认必须直接报错并带出 lastError', async () => {
+  await assert.rejects(
+    boot({ rawState: BROKEN_STATE }),
+    (error) => {
+      assert.match(error.message, /初始状态握手失败/);
+      assert.match(error.message, /期望 state\.phase 为 idle/);
+      assert.match(error.message, /读取本地状态失败/, '报错必须带出真实失败原因');
+      return true;
+    },
+  );
+});
+
+test('初始 state.json 损坏：显式 allowBootError 才允许进入 error 态', async () => {
+  const t = await boot({ rawState: BROKEN_STATE, allowBootError: true });
+  try {
+    const state = await t.state();
+    assert.equal(state.phase, 'error');
+    assert.match(state.lastError ?? '', /读取本地状态失败/);
+  } finally { t.kill(); }
+});
+
+test('state.json 损坏且备份失败：明确说明备份失败并要求手动保留原文件（PR32）', async () => {
+  const t = await boot({ rawState: BROKEN_STATE, stateCopyFail: true, allowBootError: true });
+  try {
+    const state = await waitForState(t, (x) => x.phase === 'error');
+    assert.match(state.lastError ?? '', /备份原文件失败/, '必须如实说明备份失败');
+    assert.match(state.lastError ?? '', /手动保留原文件/, '必须提示用户手动保留原文件');
+    assert.doesNotMatch(state.lastError ?? '', /已备份为/, '备份失败时不能声称已备份');
+    assert.match(state.lastError ?? '', /ENOSPC: injected partial copy failure/, '必须保留底层失败原因');
+    assert.equal(await readFile(t.stateFile, 'utf8'), BROKEN_STATE, '原 state.json 不能被修改');
+    const files = await readdir(t.dir);
+    assert.equal(files.some((name) => name.startsWith('state.json.broken-')), false, '备份失败不能留下 .broken-* 文件');
+  } finally { t.kill(); }
+});
+
+test('state.json 损坏且备份成功：报错带出备份文件名，备份内容与原文件一致（PR32）', async () => {
+  const t = await boot({ rawState: BROKEN_STATE, allowBootError: true });
+  try {
+    const state = await waitForState(t, (x) => x.phase === 'error');
+    assert.match(state.lastError ?? '', /原文件已备份为 state\.json\.broken-\d+/, '必须给出备份文件名');
+    assert.doesNotMatch(state.lastError ?? '', /备份原文件失败/, '备份成功时不能报告备份失败');
+    const files = await readdir(t.dir);
+    const backup = files.find((name) => name.startsWith('state.json.broken-'));
+    assert.ok(backup, '备份文件必须存在');
+    assert.equal(await readFile(`${t.dir}/${backup}`, 'utf8'), BROKEN_STATE, '备份内容必须与原文件一致');
+    assert.equal(await readFile(t.stateFile, 'utf8'), BROKEN_STATE, '原 state.json 不能被修改');
+  } finally { t.kill(); }
+});
 
 test('读盘失败态下 import 写盘失败：lastError 必须保留且内存回滚（ISSUE-07）', async () => {
   const t = await boot({ nodes: [demoNode] });
