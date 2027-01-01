@@ -110,7 +110,7 @@ jobs:
           LAST_ERROR=""
           for ATTEMPT in $(seq 1 200); do
             : > "$ERR_LOG"
-            if STATE=$(gh run list --workflow=ci.yml --commit "$GITHUB_SHA" --event push --limit 1 \
+            if STATE=$(timeout 30s gh run list --workflow=ci.yml --commit "$GITHUB_SHA" --event push --limit 1 \
               --json status,conclusion \
               --jq 'if length == 0 then "" else (.[0] | "\(.status) \(.conclusion // "")") end' \
               2>"$ERR_LOG"); then
