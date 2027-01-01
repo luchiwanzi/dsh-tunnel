@@ -102,6 +102,9 @@ jobs:
           trap 'rm -f "$ERR_LOG"' EXIT
           SUCCESS_COUNT=0
           EMPTY_COUNT=0
+          EMPTY_LIMIT=10
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then EMPTY_LIMIT=3; fi
+          NOT_FOUND_COUNT=0
           LAST_STATE=""
           LAST_GH_FAILED=0
           LAST_ERROR=""
@@ -119,10 +122,24 @@ jobs:
             if [ "$GH_FAILED" -ne 0 ]; then
               LAST_GH_FAILED=$GH_FAILED
               LAST_ERROR=$(head -c 300 "$ERR_LOG" | tr '\n' ' ')
+              EMPTY_COUNT=0
+              case "$LAST_ERROR" in
+                *"not found on the default branch"*|*"could not find any workflows named"*)
+                  NOT_FOUND_COUNT=$((NOT_FOUND_COUNT + 1))
+                  if [ "$NOT_FOUND_COUNT" -ge 3 ]; then
+                    echo "连续 $NOT_FOUND_COUNT 次查询 CI 失败（ci.yml 在默认分支不可解析）：exit $GH_FAILED $LAST_ERROR"
+                    exit 1
+                  fi
+                  ;;
+                *)
+                  NOT_FOUND_COUNT=0
+                  ;;
+              esac
               echo "第 $ATTEMPT/200 次：查询 CI 失败：exit $GH_FAILED $LAST_ERROR"
               sleep 10
               continue
             fi
+            NOT_FOUND_COUNT=0
             SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
             LAST_STATE="$STATE"
             case "$STATE" in
@@ -140,8 +157,12 @@ jobs:
                 ;;
               "")
                 EMPTY_COUNT=$((EMPTY_COUNT + 1))
-                if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$EMPTY_COUNT" -ge 3 ]; then
-                  echo "未找到本提交 $GITHUB_SHA 的 push CI 记录（连续 $EMPTY_COUNT 次）；该 ref 可能没有 push CI，补发历史版本请设 wait_for_ci=false"
+                if [ "$EMPTY_COUNT" -ge "$EMPTY_LIMIT" ]; then
+                  if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+                    echo "未找到本提交 $GITHUB_SHA 的 push CI 记录（连续 $EMPTY_COUNT 次）；该 ref 可能没有 push CI，补发历史版本请设 wait_for_ci=false"
+                  else
+                    echo "连续 $EMPTY_COUNT 次未找到本提交 $GITHUB_SHA 的 push CI 记录（上限 $EMPTY_LIMIT 次）；请确认 ci.yml 已注册并监听 push main，或 Actions 平台异常"
+                  fi
                   exit 1
                 fi
                 echo "第 $ATTEMPT/200 次：尚未找到本提交的 CI 运行，等待..."
