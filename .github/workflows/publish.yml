@@ -11,14 +11,27 @@ on:
         description: 'npm 上已存在该版本时，仍然创建 GitHub Release'
         type: boolean
         default: true
+      wait_for_ci:
+        description: '补建 Release 时也等待本提交 CI 全部通过（仅设为 false 才跳过门禁；新版本发布始终等待 CI）'
+        type: boolean
+        default: true
+
+# 同一时间只允许一个 Publish 运行；GitHub concurrency 每组最多保留 1 个 running + 1 个 pending，
+# 更新的提交会替换尚未开始的等待项（最新提交始终会执行），已在进行的发布不会被取消，
+# 避免并行发布导致 npm latest 回退或留下半发布的 Release。
+concurrency:
+  group: publish-main
+  cancel-in-progress: false
 
 jobs:
   publish:
     name: Publish to npm if version changed
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     if: github.repository_owner == 'luchiwanzi'
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
 
@@ -32,34 +45,8 @@ jobs:
           cache: pnpm
           registry-url: https://registry.npmjs.org
 
-      - run: pnpm install --frozen-lockfile
-
-      # 发布前必须过门禁：否则一次版本 bump 就能把没有跑过测试的代码直接推到 npm。
-      # 与 ci.yml 保持同一套命令；lint 失败或任一测试失败都会挡住 publish。
-      - name: 测试与静态检查
-        run: |
-          pnpm exec eslint .
-          pnpm test
-
-      - name: 环境诊断
-        run: |
-          echo "=== node / npm / pnpm ==="
-          node --version
-          npm --version
-          pnpm --version
-          echo ""
-          echo "=== package.json 身份 ==="
-          node -p "require('./package.json').name + '@' + require('./package.json').version"
-          echo ""
-          echo "=== NODE_AUTH_TOKEN 是否设置（只打长度）==="
-          if [ -n "$NODE_AUTH_TOKEN" ]; then
-            echo "已设置，长度 ${#NODE_AUTH_TOKEN}"
-          else
-            echo "未设置！NPM_TOKEN secret 缺失"
-          fi
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
+      # 先判断版本是否需要发布/补 Release，再决定是否等待 CI：文档等无版本变化的 push
+      # 跳过门禁与后续构建/发布步骤，避免白占 Publish 并发名额；需要发布时仍必须过 CI 门禁。
       - name: 检查版本是否需要发布
         id: check
         run: |
@@ -100,11 +87,143 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # CI 与 Publish 都由 push main 独立触发：这里必须等待同一提交的 CI
+      # 完整矩阵（Ubuntu + Windows）结束且成功，不能只靠本 job 在 Ubuntu
+      # 重跑的测试，否则 Windows 专属回归会被直接发布到 npm。
+      # 新版本（skip=false）无论 push/dispatch、无论 wait_for_ci 都必过门禁；
+      # wait_for_ci=false 只对补 Release（release_only）跳过门禁。
+      - name: 等待本提交 CI 全部通过
+        id: ci_gate
+        if: steps.check.outputs.skip == 'false' || ((github.event_name == 'push' || inputs.wait_for_ci == true) && steps.check.outputs.release_only == 'true')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          ERR_LOG=$(mktemp)
+          trap 'rm -f "$ERR_LOG"' EXIT
+          SUCCESS_COUNT=0
+          EMPTY_COUNT=0
+          EMPTY_LIMIT=10
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then EMPTY_LIMIT=3; fi
+          NOT_FOUND_COUNT=0
+          LAST_STATE=""
+          LAST_GH_FAILED=0
+          LAST_ERROR=""
+          DEADLINE_SECONDS=2100
+          START_TS=$(date +%s)
+          DEADLINE_TS=$((START_TS + DEADLINE_SECONDS))
+          ATTEMPT=0
+          while [ "$(date +%s)" -lt "$DEADLINE_TS" ]; do
+            ATTEMPT=$((ATTEMPT + 1))
+            : > "$ERR_LOG"
+            if STATE=$(timeout 15s gh run list --workflow=ci.yml --commit "$GITHUB_SHA" --event push --limit 1 \
+              --json status,conclusion \
+              --jq 'if length == 0 then "" else (.[0] | "\(.status) \(.conclusion // "")") end' \
+              2>"$ERR_LOG"); then
+              GH_FAILED=0
+            else
+              GH_FAILED=$?
+              STATE=""
+            fi
+            if [ "$GH_FAILED" -ne 0 ]; then
+              LAST_GH_FAILED=$GH_FAILED
+              LAST_ERROR=$(head -c 300 "$ERR_LOG" | tr '\n' ' ')
+              EMPTY_COUNT=0
+              case "$LAST_ERROR" in
+                *"not found on the default branch"*|*"could not find any workflows named"*)
+                  NOT_FOUND_COUNT=$((NOT_FOUND_COUNT + 1))
+                  if [ "$NOT_FOUND_COUNT" -ge 3 ]; then
+                    echo "连续 $NOT_FOUND_COUNT 次查询 CI 失败（ci.yml 在默认分支不可解析）：exit $GH_FAILED $LAST_ERROR"
+                    exit 1
+                  fi
+                  ;;
+                *)
+                  NOT_FOUND_COUNT=0
+                  ;;
+              esac
+              echo "第 $ATTEMPT 次：查询 CI 失败：exit $GH_FAILED $LAST_ERROR"
+              sleep 10
+              continue
+            fi
+            NOT_FOUND_COUNT=0
+            SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
+            LAST_STATE="$STATE"
+            case "$STATE" in
+              "completed success")
+                echo "本提交 $GITHUB_SHA 的 CI 已全部通过"
+                exit 0
+                ;;
+              "completed cancelled")
+                echo "本提交 $GITHUB_SHA 的 CI 已被取消（completed cancelled），可能被更新的提交取代；门禁仍阻断发布"
+                exit 1
+                ;;
+              "completed "*)
+                echo "本提交 $GITHUB_SHA 的 CI 未通过：$STATE"
+                exit 1
+                ;;
+              "")
+                EMPTY_COUNT=$((EMPTY_COUNT + 1))
+                if [ "$EMPTY_COUNT" -ge "$EMPTY_LIMIT" ]; then
+                  if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+                    echo "未找到本提交 $GITHUB_SHA 的 push CI 记录（连续 $EMPTY_COUNT 次）；该 ref 可能没有 push CI，补发历史版本请设 wait_for_ci=false"
+                  else
+                    echo "连续 $EMPTY_COUNT 次未找到本提交 $GITHUB_SHA 的 push CI 记录（上限 $EMPTY_LIMIT 次）；请确认 ci.yml 已注册并监听 push main，或 Actions 平台异常"
+                  fi
+                  exit 1
+                fi
+                echo "第 $ATTEMPT 次：尚未找到本提交的 CI 运行，等待..."
+                ;;
+              *)
+                EMPTY_COUNT=0
+                echo "第 $ATTEMPT 次：CI 状态 $STATE"
+                ;;
+            esac
+            sleep 10
+          done
+          if [ "$SUCCESS_COUNT" -eq 0 ]; then
+            echo "连续查询 CI 失败（最后一次 exit $LAST_GH_FAILED：$LAST_ERROR）"
+          else
+            echo "等待本提交 CI 超时（已等待约 $DEADLINE_SECONDS 秒），最后状态：$LAST_STATE"
+          fi
+          exit 1
+
+      - run: pnpm install --frozen-lockfile
+        if: steps.check.outputs.skip == 'false'
+
+      # 发布前必须过门禁：否则一次版本 bump 就能把没有跑过测试的代码直接推到 npm。
+      # 与 ci.yml 保持同一套命令；lint 失败或任一测试失败都会挡住 publish。
+      - name: 测试与静态检查
+        if: steps.check.outputs.skip == 'false'
+        run: |
+          pnpm exec eslint .
+          pnpm test
+
+      - name: 环境诊断
+        if: steps.check.outputs.skip == 'false'
+        run: |
+          echo "=== node / npm / pnpm ==="
+          node --version
+          npm --version
+          pnpm --version
+          echo ""
+          echo "=== package.json 身份 ==="
+          node -p "require('./package.json').name + '@' + require('./package.json').version"
+          echo ""
+          echo "=== NODE_AUTH_TOKEN 是否设置（只打长度）==="
+          if [ -n "$NODE_AUTH_TOKEN" ]; then
+            echo "已设置，长度 ${#NODE_AUTH_TOKEN}"
+          else
+            echo "未设置！NPM_TOKEN secret 缺失"
+          fi
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
       # release_only=true 表示「npm 上已有该版本，本次只补建 Release」，
       # 此时跳过 npm 发布与验证，避免重复发布报错。
       - name: 发布到 npm
         id: npm_publish
-        if: steps.check.outputs.skip == 'false' && steps.check.outputs.release_only != 'true'
+        if: (steps.ci_gate.outcome == 'success' || steps.ci_gate.outcome == 'skipped') && steps.check.outputs.skip == 'false' && steps.check.outputs.release_only != 'true'
         run: |
           echo "开始发布 ${{ steps.check.outputs.name }}@${{ steps.check.outputs.version }}"
           set +e
@@ -122,7 +241,7 @@ jobs:
 
       - name: 发布后验证
         id: npm_verify
-        if: steps.check.outputs.skip == 'false' && steps.check.outputs.release_only != 'true'
+        if: (steps.ci_gate.outcome == 'success' || steps.ci_gate.outcome == 'skipped') && steps.check.outputs.skip == 'false' && steps.check.outputs.release_only != 'true'
         run: |
           NAME="${{ steps.check.outputs.name }}"
           WANT="${{ steps.check.outputs.version }}"
@@ -147,8 +266,9 @@ jobs:
       # 直接塞进 --notes 会让 Markdown 变成一行，代码块也无法渲染。
       # 条件：release_only 时直接用已存在的 npm 版本补建；正常发布时只要「发布到 npm」
       # 本身成功就建，不被「发布后验证」的 registry 延迟/失败拖累（验证步骤继续报红提示）。
+      # 另外必须确认门禁成功或跳过（ci_gate.outcome），门禁失败时即使 release_only 也不得建 Release。
       - name: 创建 GitHub Release
-        if: ${{ always() && !cancelled() && steps.check.outputs.version != '' && (steps.check.outputs.release_only == 'true' || steps.npm_publish.outcome == 'success') }}
+        if: ${{ always() && !cancelled() && (steps.ci_gate.outcome == 'success' || steps.ci_gate.outcome == 'skipped') && steps.check.outputs.version != '' && (steps.check.outputs.release_only == 'true' || steps.npm_publish.outcome == 'success') }}
         run: |
           VERSION="${{ steps.check.outputs.version }}"
           TAG="v$VERSION"
