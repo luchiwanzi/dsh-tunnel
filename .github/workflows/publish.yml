@@ -108,9 +108,14 @@ jobs:
           LAST_STATE=""
           LAST_GH_FAILED=0
           LAST_ERROR=""
-          for ATTEMPT in $(seq 1 200); do
+          DEADLINE_SECONDS=2100
+          START_TS=$(date +%s)
+          DEADLINE_TS=$((START_TS + DEADLINE_SECONDS))
+          ATTEMPT=0
+          while [ "$(date +%s)" -lt "$DEADLINE_TS" ]; do
+            ATTEMPT=$((ATTEMPT + 1))
             : > "$ERR_LOG"
-            if STATE=$(gh run list --workflow=ci.yml --commit "$GITHUB_SHA" --event push --limit 1 \
+            if STATE=$(timeout 15s gh run list --workflow=ci.yml --commit "$GITHUB_SHA" --event push --limit 1 \
               --json status,conclusion \
               --jq 'if length == 0 then "" else (.[0] | "\(.status) \(.conclusion // "")") end' \
               2>"$ERR_LOG"); then
@@ -135,7 +140,7 @@ jobs:
                   NOT_FOUND_COUNT=0
                   ;;
               esac
-              echo "第 $ATTEMPT/200 次：查询 CI 失败：exit $GH_FAILED $LAST_ERROR"
+              echo "第 $ATTEMPT 次：查询 CI 失败：exit $GH_FAILED $LAST_ERROR"
               sleep 10
               continue
             fi
@@ -165,11 +170,11 @@ jobs:
                   fi
                   exit 1
                 fi
-                echo "第 $ATTEMPT/200 次：尚未找到本提交的 CI 运行，等待..."
+                echo "第 $ATTEMPT 次：尚未找到本提交的 CI 运行，等待..."
                 ;;
               *)
                 EMPTY_COUNT=0
-                echo "第 $ATTEMPT/200 次：CI 状态 $STATE"
+                echo "第 $ATTEMPT 次：CI 状态 $STATE"
                 ;;
             esac
             sleep 10
@@ -177,7 +182,7 @@ jobs:
           if [ "$SUCCESS_COUNT" -eq 0 ]; then
             echo "连续查询 CI 失败（最后一次 exit $LAST_GH_FAILED：$LAST_ERROR）"
           else
-            echo "等待本提交 CI 超时，最后状态：$LAST_STATE"
+            echo "等待本提交 CI 超时（已等待约 $DEADLINE_SECONDS 秒），最后状态：$LAST_STATE"
           fi
           exit 1
 
@@ -216,7 +221,7 @@ jobs:
       # 此时跳过 npm 发布与验证，避免重复发布报错。
       - name: 发布到 npm
         id: npm_publish
-        if: steps.check.outputs.skip == 'false' && steps.check.outputs.release_only != 'true'
+        if: (steps.ci_gate.outcome == 'success' || steps.ci_gate.outcome == 'skipped') && steps.check.outputs.skip == 'false' && steps.check.outputs.release_only != 'true'
         run: |
           echo "开始发布 ${{ steps.check.outputs.name }}@${{ steps.check.outputs.version }}"
           set +e
@@ -234,7 +239,7 @@ jobs:
 
       - name: 发布后验证
         id: npm_verify
-        if: steps.check.outputs.skip == 'false' && steps.check.outputs.release_only != 'true'
+        if: (steps.ci_gate.outcome == 'success' || steps.ci_gate.outcome == 'skipped') && steps.check.outputs.skip == 'false' && steps.check.outputs.release_only != 'true'
         run: |
           NAME="${{ steps.check.outputs.name }}"
           WANT="${{ steps.check.outputs.version }}"
