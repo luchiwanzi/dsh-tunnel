@@ -146,6 +146,45 @@ test('重新开启允许不安全节点后必须清除“已隐藏”警告', as
   } finally { t.kill(); }
 });
 
+test('旧版本残留的“已隐藏”警告在开关已开启时启动即清理，其它警告保留', async () => {
+  const keep = '1 个节点禁用了证书校验（skip-cert-verify），存在中间人风险';
+  const keepPrefix = '已隐藏但非本插件文案的其它提示';
+  const stale = '已隐藏 1 个关闭证书校验的节点（重新开启即可恢复）';
+  const t = await boot({
+    nodes: [demoNode, unsafeNode],
+    mutateState: (seed) => {
+      seed.allowInsecure = true;
+      seed.warnings = [stale, keep, keepPrefix];
+    },
+  });
+  try {
+    const state = await t.state();
+    assert.equal(state.subscription.allowInsecure, true);
+    assert.equal(state.subscription.warnings.some((item) => item.startsWith('已隐藏 ')), false, '开关已开启时旧“已隐藏”警告必须被清理');
+    assert.deepEqual(state.subscription.warnings, [keep, keepPrefix], '其它警告不能被误删，只按带空格的「已隐藏 」前缀过滤');
+    // 再次写入同一开关（同值早退）也不应把警告带回来
+    const res = await t.call({ action: 'setAllowInsecure', allowInsecure: true });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.state.subscription.warnings, [keep, keepPrefix]);
+  } finally { t.kill(); }
+});
+
+test('旧版本残留的“已隐藏”警告在开关关闭时启动必须保留（仍成立）', async () => {
+  const stale = '已隐藏 1 个关闭证书校验的节点（重新开启即可恢复）';
+  const t = await boot({
+    nodes: [demoNode, unsafeNode],
+    mutateState: (seed) => {
+      seed.allowInsecure = false;
+      seed.warnings = [stale];
+    },
+  });
+  try {
+    const state = await t.state();
+    assert.equal(state.subscription.allowInsecure, false);
+    assert.deepEqual(state.subscription.warnings, [stale], '关闭状态下“已隐藏”警告仍然成立，不能清理');
+  } finally { t.kill(); }
+});
+
 test('提示文案写盘失败不能中止连接（A4）', async () => {
   const t = await boot({ fakeCore: true, missingGeodata: true, egress: 'ok' });
   try {
