@@ -12,7 +12,7 @@ on:
         type: boolean
         default: true
       wait_for_ci:
-        description: '手动触发时也等待本提交 CI 全部通过（仅设为 false 才跳过门禁）'
+        description: '补建 Release 时也等待本提交 CI 全部通过（仅设为 false 才跳过门禁；新版本发布始终等待 CI）'
         type: boolean
         default: true
 
@@ -90,9 +90,11 @@ jobs:
       # CI 与 Publish 都由 push main 独立触发：这里必须等待同一提交的 CI
       # 完整矩阵（Ubuntu + Windows）结束且成功，不能只靠本 job 在 Ubuntu
       # 重跑的测试，否则 Windows 专属回归会被直接发布到 npm。
+      # 新版本（skip=false）无论 push/dispatch、无论 wait_for_ci 都必过门禁；
+      # wait_for_ci=false 只对补 Release（release_only）跳过门禁。
       - name: 等待本提交 CI 全部通过
         id: ci_gate
-        if: (github.event_name == 'push' || inputs.wait_for_ci == true) && (steps.check.outputs.skip == 'false' || steps.check.outputs.release_only == 'true')
+        if: steps.check.outputs.skip == 'false' || ((github.event_name == 'push' || inputs.wait_for_ci == true) && steps.check.outputs.release_only == 'true')
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
