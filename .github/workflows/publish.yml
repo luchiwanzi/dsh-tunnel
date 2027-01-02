@@ -66,22 +66,28 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "版本已在 npm 上，本次不重复发布"
             if [ "$FORCE" = "true" ]; then
-              echo "release_only=true" >> "$GITHUB_OUTPUT"
-              echo "version=$LOCAL" >> "$GITHUB_OUTPUT"
-              echo "name=$NAME" >> "$GITHUB_OUTPUT"
+              {
+                echo "release_only=true"
+                echo "version=$LOCAL"
+                echo "name=$NAME"
+              } >> "$GITHUB_OUTPUT"
               echo "手动模式：只补建 GitHub Release"
             elif ! gh release view "$TAG" >/dev/null 2>&1; then
-              echo "release_only=true" >> "$GITHUB_OUTPUT"
-              echo "version=$LOCAL" >> "$GITHUB_OUTPUT"
-              echo "name=$NAME" >> "$GITHUB_OUTPUT"
+              {
+                echo "release_only=true"
+                echo "version=$LOCAL"
+                echo "name=$NAME"
+              } >> "$GITHUB_OUTPUT"
               echo "npm 已有该版本但 GitHub Release $TAG 缺失：本次只补建 Release"
             else
               echo "GitHub Release $TAG 已存在，无需补建"
             fi
           else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            echo "version=$LOCAL" >> "$GITHUB_OUTPUT"
-            echo "name=$NAME" >> "$GITHUB_OUTPUT"
+            {
+              echo "skip=false"
+              echo "version=$LOCAL"
+              echo "name=$NAME"
+            } >> "$GITHUB_OUTPUT"
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
